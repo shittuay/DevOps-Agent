@@ -2299,8 +2299,8 @@ were removed (`AI_ENDPOINTS`, `query_bigquery` in `safety.py`). Guard:
 `tests/test_review_2026_11_18.py`.
 
 Still open: sandbox mode is ignored on `api/v1` and `/v1/agent`; `POST /api/push/devices` moves a
-known APNs token to any signed-in account; signup says "Email already registered"; an org's only
-owner can demote or remove themselves, leaving no owner.
+known APNs token to any signed-in account; signup says "Email already registered". (An org's only
+owner demoting or removing themselves was fixed 2026-11-29.)
 2026-11-19 scheduled review: **the generic read escape hatches no longer hand out secrets
 unconfirmed.** `aws_api_read('secretsmanager','get_secret_value')`, `ssm get_parameter(s)` (SecureString
 plaintext), STS/SSO/ECR/Redshift credential calls, `azure_api_read` on a `*key*`/`*credential*`/`*sas*`
@@ -2353,6 +2353,12 @@ transcript that includes cloud tool results, so a crafted resource tag could pla
 non-numeric deltas (one used to 500 the whole summary). It also sends the transcript to
 Anthropic, so it is now in `AI_ENDPOINTS` and the app's consent screen. Guard:
 `tests/test_learning_summary_hardening.py`.
+
+2026-11-29 scheduled review: **an organization always keeps an owner.** Its only owner could
+demote or remove themselves, leaving a team nobody could hand ownership to.
+`MultiTenancyService.is_last_owner()` is checked by `update_member_role()` / `remove_member()`
+(service and routes); name another owner first. `core.py`'s Kimi rate-limit retry now goes
+through `kimi_create_with_fallback` too. Guard: `tests/test_review_2026_11_29.py`.
 
 ### Known gaps found by the 2026-10-14 docs audit (not yet fixed)
 
