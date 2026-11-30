@@ -75,6 +75,22 @@ def _get_conversation_history(user_id, conversation_id):
     return [{'role': m.role, 'content': m.content} for m in prior]
 
 
+
+def _learning_and_sandbox_context(prefs, preferences_context):
+    """Add the Learning and Sandbox prompt text; sandbox does not depend on learning mode.
+
+    Sandbox must simulate every tool whenever the user turned it on, as on the web chat.
+    """
+    if not prefs:
+        return preferences_context, False
+    from app import LEARNING_MODE_CONTEXT, SANDBOX_MODE_ADDENDUM
+    if prefs.learning_mode:
+        preferences_context = (preferences_context or '') + '\n\n' + LEARNING_MODE_CONTEXT
+    sandbox_active = bool(prefs.sandbox_mode)
+    if sandbox_active:
+        preferences_context = (preferences_context or '') + '\n' + SANDBOX_MODE_ADDENDUM
+    return preferences_context, sandbox_active
+
 def _process_message(agent, message, conversation_history, preferences_context, user_id, model_config, trial_context=None, sandbox_mode=False):
     """Process a message through the appropriate AI provider with failover."""
     from services.chat_service import process_free_tier_chat, is_anthropic_error
@@ -346,16 +362,7 @@ def send_message(conversation_id):
     db.session.commit()
 
     preferences_context = prefs.get_context_for_prompt() if prefs else None
-    sandbox_active = False
-    if prefs and prefs.learning_mode:
-        try:
-            from app import LEARNING_MODE_CONTEXT, SANDBOX_MODE_ADDENDUM
-            preferences_context = (preferences_context or '') + '\n\n' + LEARNING_MODE_CONTEXT
-            if prefs.sandbox_mode:
-                preferences_context += '\n' + SANDBOX_MODE_ADDENDUM
-                sandbox_active = True
-        except ImportError:
-            pass
+    preferences_context, sandbox_active = _learning_and_sandbox_context(prefs, preferences_context)
 
     try:
         from services.memory_service import get_context_for_conversation
@@ -393,10 +400,11 @@ def send_message(conversation_id):
         # Deduct credit only after successful AI response
         subscription.use_credit()
     except Exception as e:
-        response = f"Error processing request: {str(e)}"
+        logger.error(f"API v1 message error for user {user_id}: {e}", exc_info=True)
+        response = "Sorry, something went wrong while processing that request. Please try again."
         actual_mc = model_config
         success = False
-        error_msg = str(e)
+        error_msg = str(e)[:500]
 
     is_first = conversation.title == 'New Chat'
 
@@ -563,16 +571,7 @@ def api_v1_chat_stream():
 
     # Preferences
     preferences_context = prefs.get_context_for_prompt() if prefs else None
-    sandbox_active = False
-    if prefs and prefs.learning_mode:
-        try:
-            from app import LEARNING_MODE_CONTEXT, SANDBOX_MODE_ADDENDUM
-            preferences_context = (preferences_context or '') + '\n\n' + LEARNING_MODE_CONTEXT
-            if prefs.sandbox_mode:
-                preferences_context += '\n' + SANDBOX_MODE_ADDENDUM
-                sandbox_active = True
-        except ImportError:
-            pass
+    preferences_context, sandbox_active = _learning_and_sandbox_context(prefs, preferences_context)
 
     # Build trial context for free-tier users
     trial_context = None
@@ -719,7 +718,7 @@ def api_v1_chat_stream():
 
         except Exception as e:
             logger.error(f"Stream error: {e}", exc_info=True)
-            yield f"data: {json.dumps({'type': 'error', 'content': str(e)})}\n\n"
+            yield f"data: {json.dumps({'type': 'error', 'content': 'Something went wrong while processing that request. Please try again.'})}\n\n"
 
     return current_app.response_class(
         generate(),

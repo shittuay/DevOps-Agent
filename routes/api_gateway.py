@@ -4,6 +4,7 @@ API Gateway Routes
 from flask import Blueprint, render_template, request, jsonify, flash, redirect, url_for
 from flask_login import login_required, current_user
 from functools import wraps
+import re
 import time
 from services.credit_service import CreditService
 from services.chat_service import ensure_non_empty_response
@@ -374,7 +375,7 @@ def api_list_conversations():
       { "conversations": [{ "id", "title", "message_count", "updated_at" }],
         "total": N }
     """
-    from models import Conversation
+    from models import Conversation, ChatMessage
     api_key_record = request.api_key
     user_id = api_key_record.user_id
 
@@ -387,7 +388,7 @@ def api_list_conversations():
     # Only return conversations created via API (prefixed with 'api-')
     query = Conversation.query.filter(
         Conversation.user_id == user_id,
-        Conversation.conversation_id.like('api-%')
+        Conversation.id.like('api-%')
     )
     total = query.count()
     convs = query.order_by(Conversation.updated_at.desc()).offset(offset).limit(limit).all()
@@ -395,9 +396,9 @@ def api_list_conversations():
     return jsonify({
         'conversations': [
             {
-                'id': c.conversation_id,
-                'title': c.title or c.conversation_id,
-                'message_count': c.message_count if hasattr(c, 'message_count') else 0,
+                'id': c.id,
+                'title': c.title or c.id,
+                'message_count': ChatMessage.query.filter_by(user_id=user_id, conversation_id=c.id).count(),
                 'updated_at': c.updated_at.isoformat() if c.updated_at else None,
             }
             for c in convs
@@ -584,6 +585,55 @@ def api_execute_tool():
     })
 
 
+_API_CONV_ID_RE = re.compile(r'^[a-zA-Z0-9_-]{1,46}$')
+
+
+def _api_conversation(user_id, api_key_id, raw_conv_id):
+    """Resolve the caller's conversation id and make sure its Conversation row exists.
+
+    Returns (conversation_id, error). ChatMessage.conversation_id is a foreign key to
+    conversations.id (String(50)), so saving a turn under an id with no row, or a longer
+    one, fails on Postgres. Conversation ids are global, so an id another user already
+    owns is refused rather than written into.
+    """
+    from models import db, Conversation
+    if raw_conv_id is None or raw_conv_id == '':
+        conversation_id = f'api-{api_key_id}-default'
+    elif not isinstance(raw_conv_id, str) or not _API_CONV_ID_RE.match(raw_conv_id):
+        return None, 'conversation_id must be letters, digits, hyphens or underscores, max 46 characters'
+    else:
+        # The api- prefix keeps API conversations apart from web-chat ids.
+        conversation_id = raw_conv_id if raw_conv_id.startswith('api-') else f'api-{raw_conv_id}'
+    conv = Conversation.query.get(conversation_id)
+    if conv is None:
+        db.session.add(Conversation(id=conversation_id, user_id=user_id,
+                                    title='API conversation', preview='API conversation'))
+        db.session.commit()
+    elif conv.user_id != user_id:
+        return None, 'conversation_id is already in use; choose another'
+    return conversation_id, None
+
+
+def _api_history(user_id, conversation_id, limit=20):
+    from models import ChatMessage
+    rows = ChatMessage.query.filter_by(
+        user_id=user_id, conversation_id=conversation_id
+    ).order_by(ChatMessage.timestamp.desc()).limit(limit).all()
+    return [{'role': r.role, 'content': r.content} for r in reversed(rows)]
+
+
+def _api_sandbox_context(prefs):
+    """(prompt text, active) for a user's Sandbox Mode on the developer API.
+
+    Sandbox promises nothing touches real infrastructure, so it must apply here
+    exactly as on the web chat; without it an API call ran real tools.
+    """
+    if not (prefs and prefs.sandbox_mode):
+        return None, False
+    from app import SANDBOX_MODE_ADDENDUM
+    return SANDBOX_MODE_ADDENDUM, True
+
+
 @api_gateway_bp.route('/v1/agent/stream', methods=['POST'])
 @api_key_required('agent')
 def api_agent_stream():
@@ -601,7 +651,6 @@ def api_agent_stream():
     from flask import Response, current_app, stream_with_context
     from models import db, UserSubscription, UsageLog, ChatMessage
     import json as _json
-    import re
 
     api_key_record = request.api_key
     user_id = api_key_record.user_id
@@ -656,16 +705,12 @@ def api_agent_stream():
             yield f"data: {_json.dumps({'type': 'error', 'message': 'Message blocked by content policy. Repeated violations may result in account suspension.'})}\n\n"
         return Response(stream_with_context(_err()), mimetype='text/event-stream')
 
-    raw_conv_id = data.get('conversation_id')
-    if raw_conv_id and isinstance(raw_conv_id, str) and re.match(r'^[a-zA-Z0-9_-]{1,64}$', raw_conv_id):
-        conversation_id = raw_conv_id if raw_conv_id.startswith('api-') else f'api-{raw_conv_id}'
-    else:
-        conversation_id = f'api-{api_key_record.id}-default'
-
-    history_rows = ChatMessage.query.filter_by(
-        user_id=user_id, conversation_id=conversation_id
-    ).order_by(ChatMessage.created_at.desc()).limit(20).all()
-    history = [{'role': r.role, 'content': r.content} for r in reversed(history_rows)]
+    conversation_id, conv_error = _api_conversation(user_id, api_key_record.id, data.get('conversation_id'))
+    if conv_error:
+        def _err():
+            yield f"data: {_json.dumps({'type': 'error', 'message': conv_error})}\n\n"
+        return Response(stream_with_context(_err()), mimetype='text/event-stream')
+    history = _api_history(user_id, conversation_id)
 
     agent_instance = current_app.config.get('DEVOPS_AGENT')
     if not agent_instance:
@@ -678,6 +723,7 @@ def api_agent_stream():
     prefs = UserPreferences.query.filter_by(user_id=user_id).first()
     prefs_provider = getattr(prefs, 'preferred_model_provider', None) if prefs else None
     model_config = resolve_model_with_preference(tier_name, prefs_provider)
+    sandbox_context, sandbox_active = _api_sandbox_context(prefs)
 
     def generate():
         from services.secret_detector import redact_secrets, StreamingRedactor
@@ -688,8 +734,10 @@ def api_agent_stream():
                 user_message=message,
                 conversation_history=history,
                 user_id=user_id,
+                user_preferences_context=sandbox_context,
                 provider=model_config.provider if model_config.provider == 'kimi' else None,
                 model_override=model_config.model,
+                sandbox_mode=sandbox_active,
             ):
                 if isinstance(chunk, dict):
                     if chunk.get('type') == 'tool_use':
@@ -729,7 +777,7 @@ def api_agent_stream():
 
         except Exception as e:
             current_app.logger.error(f"API stream error for user {user_id}: {e}", exc_info=True)
-            yield f"data: {_json.dumps({'type': 'error', 'message': str(e)})}\n\n"
+            yield f"data: {_json.dumps({'type': 'error', 'message': 'Agent error. Please try again.'})}\n\n"
 
     return Response(
         stream_with_context(generate()),
@@ -817,24 +865,11 @@ def api_agent():
         db.session.commit()
         return jsonify({'error': 'Message blocked by content policy. Repeated violations may result in account suspension.'}), 400
 
-    import re
-    raw_conv_id = data.get('conversation_id')
-    if raw_conv_id is not None:
-        if not isinstance(raw_conv_id, str) or len(raw_conv_id) > 64 or not re.match(r'^[a-zA-Z0-9_-]+$', raw_conv_id):
-            return jsonify({'error': 'conversation_id must be alphanumeric (hyphens/underscores allowed), max 64 chars'}), 400
-        # Enforce api- prefix to prevent collision with web-UI conversation IDs
-        if not raw_conv_id.startswith('api-'):
-            raw_conv_id = f'api-{raw_conv_id}'
-        conversation_id = raw_conv_id
-    else:
-        conversation_id = f'api-{api_key_record.id}-default'
-
-    # Load recent conversation history for this conversation_id (last 20 turns)
+    conversation_id, conv_error = _api_conversation(user_id, api_key_record.id, data.get('conversation_id'))
+    if conv_error:
+        return jsonify({'error': conv_error}), 400
     from models import ChatMessage
-    history_rows = ChatMessage.query.filter_by(
-        user_id=user_id, conversation_id=conversation_id
-    ).order_by(ChatMessage.created_at.desc()).limit(20).all()
-    history = [{'role': r.role, 'content': r.content} for r in reversed(history_rows)]
+    history = _api_history(user_id, conversation_id)
 
     # Run the agent
     from src.agent.core import DevOpsAgent
@@ -852,14 +887,17 @@ def api_agent():
 
     model_config = resolve_model_with_preference(tier_name, prefs_provider)
     provider = model_config.provider
+    sandbox_context, sandbox_active = _api_sandbox_context(prefs)
 
     try:
         response_text = agent_instance.process_message_isolated(
             user_message=message,
             conversation_history=history,
             user_id=user_id,
+            user_preferences_context=sandbox_context,
             provider=provider if provider == 'kimi' else None,
             model_override=model_config.model,
+            sandbox_mode=sandbox_active,
         )
         from services.secret_detector import redact_secrets
         response_text = redact_secrets(response_text)
@@ -868,7 +906,7 @@ def api_agent():
         success = True
     except Exception as e:
         current_app.logger.error(f"API agent error for user {user_id}: {e}", exc_info=True)
-        return jsonify({'error': 'Agent error', 'detail': str(e)}), 500
+        return jsonify({'error': 'Agent error'}), 500
 
     # Save user message + assistant response
     db.session.add(ChatMessage(user_id=user_id, conversation_id=conversation_id, role='user', content=message))
