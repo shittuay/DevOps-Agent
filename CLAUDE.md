@@ -2345,6 +2345,22 @@ Still open (not fixed): login messages reveal which accounts exist; sandbox mode
 account. (`query_bigquery` was fixed 2026-11-14; the map's `esc()` now escapes quotes and is not
 used inside inline handlers.)
 
+2026-11-30 scheduled review: **the developer API's chat endpoints work, and Sandbox applies to
+them.** `/api-gateway/v1/agent` and `/v1/agent/stream` ordered history by `ChatMessage.created_at`,
+which doesn't exist (the column is `timestamp`), so every call failed; they also saved messages under
+an `api-...` id with no `Conversation` row (a foreign key on Postgres) and allowed ids longer than the
+50-character column. Both now use `routes/api_gateway._api_conversation()` (creates the row, max 46
+characters before the `api-` prefix, refuses an id another user owns) and `_api_history()`. They
+also passed no `sandbox_mode`, so a user in Sandbox ran real tools through an API key; now
+`_api_sandbox_context(prefs)` passes it plus `SANDBOX_MODE_ADDENDUM`. `/api/v1` conversations only
+honoured sandbox with Learning on; `_learning_and_sandbox_context()` treats them separately, as the
+web chat does. None of these routes echo exception text any more. `tasks/maintenance_tasks.py` had
+the same `created_at` mistake, and `GET /api-gateway/v1/conversations` filtered on a nonexistent
+`Conversation.conversation_id` (it is `id`). API conversations now also appear in the web chat's
+conversation list, titled "API conversation". This closes "sandbox mode is ignored on `api/v1` and `/v1/agent`"
+in the Still-open lists below. Not changed: `/v1/execute` and `/api/v1/tools/execute` run the named
+tool for real even in Sandbox. Guard: `tests/test_review_2026_11_30.py`.
+
 2026-11-11 scheduled review: **Settings > Learning escapes the session summary** (summary,
 topics, key lessons, domain labels went into `innerHTML` raw; the summary is Haiku output from a
 transcript that includes cloud tool results, so a crafted resource tag could plant script).
