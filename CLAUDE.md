@@ -2299,8 +2299,14 @@ were removed (`AI_ENDPOINTS`, `query_bigquery` in `safety.py`). Guard:
 `tests/test_review_2026_11_18.py`.
 
 Still open: sandbox mode is ignored on `api/v1` and `/v1/agent`; `POST /api/push/devices` moves a
-known APNs token to any signed-in account; signup says "Email already registered"; an org's only
-owner can demote or remove themselves, leaving no owner.
+known APNs token to any signed-in account; signup says "Email already registered". (The only
+owner demoting or removing themselves was fixed 2026-12-01.)
+2026-12-01 scheduled review: **an organization always keeps an owner.** The only active owner can
+no longer demote or remove themselves (route flash + `MultiTenancyService.is_last_owner()` checked
+in `update_member_role`/`remove_member`); make someone else owner first. `/api/stripe/status`
+(platform billing config, no callers) is `@admin_required`. Billing API handlers and the global 500
+handler's `/api/stripe|subscription|credits` branch no longer return `str(e)`; errors are logged.
+Guard: `tests/test_review_2026_12_01.py`.
 2026-11-19 scheduled review: **the generic read escape hatches no longer hand out secrets
 unconfirmed.** `aws_api_read('secretsmanager','get_secret_value')`, `ssm get_parameter(s)` (SecureString
 plaintext), STS/SSO/ECR/Redshift credential calls, `azure_api_read` on a `*key*`/`*credential*`/`*sas*`
