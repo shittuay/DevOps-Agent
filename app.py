@@ -676,10 +676,6 @@ def handle_exception(e):
             'details': 'The system is processing another request. This usually resolves quickly.'
         }), 503
 
-    # For stripe/billing endpoints, show actual error for debugging
-    if request.path.startswith('/api/stripe') or request.path.startswith('/api/subscription') or request.path.startswith('/api/credits'):
-        return jsonify({'error': str(e), 'path': request.path}), 500
-
     # For other errors in API endpoints, return JSON
     if request.path.startswith('/api/') or request.path.startswith('/chat'):
         return jsonify({'error': 'An internal error occurred. Please try again.'}), 500

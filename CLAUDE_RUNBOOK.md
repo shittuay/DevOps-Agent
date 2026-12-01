@@ -4301,3 +4301,19 @@ restarted. Fix: pins back to 12.3.0 / 2.8.0 and the check back to 3.10. Lesson: 
 equal the server's Python is only a guard if it is moved *after* the server, never in the same PR
 as the bump. The upgrade itself is blocked on disk space (1.4 GB free; it needs the 1.4 GB old venv
 plus 700 MB).
+
+
+## 2026-12-01 scheduled review: last org owner, Stripe status, billing error text
+
+- **An org could end up with no owner.** `update_member_role` and `remove_member` only checked that
+  the *caller* was an owner, so the sole owner could demote or remove themselves. Nobody could then
+  use owner-only actions or transfer ownership. Now refused in the route and in
+  `MultiTenancyService` (`is_last_owner()`); promoting another member to owner first still works.
+- **`/api/stripe/status`** returned platform billing configuration (key prefix, base URL, which
+  price ids are set) to any signed-in user. Nothing in the app calls it; it is admin-only now.
+- **Exception text in billing responses.** Seven billing handlers (one of them,
+  `/api/subscription/tiers`, unauthenticated) and the global 500 handler's billing branch returned
+  `str(e)` to the browser, which can carry database or Stripe internals. They return a generic
+  message; the exception is still logged. The Stripe webhook's 400 on a bad signature still
+  returns the verification message (only Stripe calls it).
+- Guard: `tests/test_review_2026_12_01.py`.
