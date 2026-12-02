@@ -237,6 +237,9 @@
 </style>
 
 <script>
+function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 document.addEventListener('DOMContentLoaded', function() {
     loadAPIKeys();
     loadWebhooks();
@@ -264,9 +267,9 @@ function renderAPIKeys(keys) {
 
     tbody.innerHTML = keys.map(key => `
         <tr>
-            <td>${key.name}</td>
-            <td><code>${key.key_prefix}****</code></td>
-            <td>${(key.scopes || []).join(', ')}</td>
+            <td>${esc(key.name)}</td>
+            <td><code>${esc(key.key_prefix)}****</code></td>
+            <td>${esc((key.scopes || []).join(', '))}</td>
             <td>${key.last_used_at ? new Date(key.last_used_at).toLocaleDateString() : 'Never'}</td>
             <td>
                 <button class="btn btn-sm btn-danger" onclick="revokeKey(${key.id})">Revoke</button>
@@ -297,8 +300,8 @@ function renderWebhooks(webhooks) {
 
     tbody.innerHTML = webhooks.map(wh => `
         <tr>
-            <td>${wh.name}</td>
-            <td><code>${wh.url.substring(0, 30)}...</code></td>
+            <td>${esc(wh.name)}</td>
+            <td><code>${esc((wh.url || '').substring(0, 30))}...</code></td>
             <td>${(wh.events || []).length} events</td>
             <td><span class="badge ${wh.is_active ? 'badge-success' : 'badge-secondary'}">${wh.is_active ? 'Active' : 'Inactive'}</span></td>
             <td>

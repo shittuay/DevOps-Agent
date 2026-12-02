@@ -31,6 +31,9 @@
 .badge-secondary { background: #6c757d; color: white; }
 </style>
 <script>
+function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 document.addEventListener('DOMContentLoaded', loadWebhooks);
 async function loadWebhooks() {
     const response = await fetch('/api-gateway/api/webhooks');
@@ -47,8 +50,8 @@ function renderWebhooks(webhooks) {
     }
     tbody.innerHTML = webhooks.map(w => `
         <tr>
-            <td>${w.name}</td>
-            <td><code>${w.url.substring(0, 40)}...</code></td>
+            <td>${esc(w.name)}</td>
+            <td><code>${esc((w.url || '').substring(0, 40))}...</code></td>
             <td>${(w.events || []).length} events</td>
             <td><span class="badge badge-${w.is_active ? 'success' : 'secondary'}">${w.is_active ? 'Active' : 'Inactive'}</span></td>
             <td>${w.total_deliveries || 0} (${w.successful_deliveries || 0} ok)</td>
