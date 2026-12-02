@@ -2354,6 +2354,14 @@ non-numeric deltas (one used to 500 the whole summary). It also sends the transc
 Anthropic, so it is now in `AI_ENDPOINTS` and the app's consent screen. Guard:
 `tests/test_learning_summary_hardening.py`.
 
+2026-12-02 scheduled review: **the API-gateway pages' buttons work.** `/api-gateway/webhooks/<id>/test`,
+`/toggle`, `/delete` and `/api-gateway/keys/<id>/revoke` are called with `fetch()` by the Webhooks, API
+Keys, dashboard and Settings pages, but only ever redirected to HTML, so Test failed inside
+`response.json()` and every click queued a stray flash for the next page. They now answer JSON when the
+client prefers it (`_wants_json()`: fetch's `*/*`) and still redirect a browser form post. A failed test
+delivery reports the endpoint's status code or a fixed phrase, never exception text. Key and webhook
+names and URLs are escaped on those pages. Guard: `tests/test_review_2026_12_02.py`.
+
 ### Known gaps found by the 2026-10-14 docs audit (not yet fixed)
 
 - **`docker-compose.yml`'s `app` service has `build: .` but there is no Dockerfile.**

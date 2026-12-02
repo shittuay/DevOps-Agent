@@ -20,6 +20,11 @@ _WEBHOOK_EVENTS = [
 ]
 
 
+def _wants_json() -> bool:
+    """True for the pages' fetch() calls (Accept */* or JSON), False for a browser form post."""
+    return request.accept_mimetypes.best_match(['application/json', 'text/html']) == 'application/json'
+
+
 def _api_key_from_request():
     """X-API-Key or Authorization: Bearer. Never the query string: a key in a
     URL lands in proxy and access logs and browser history."""
@@ -158,11 +163,10 @@ def revoke_key(key_id):
     from services.api_gateway import APIGatewayService
     service = APIGatewayService()
 
-    if service.revoke_api_key(key_id, current_user.id):
-        flash('API key revoked.', 'success')
-    else:
-        flash('Failed to revoke API key.', 'error')
-
+    ok = service.revoke_api_key(key_id, current_user.id)
+    if _wants_json():
+        return jsonify({'success': ok}) if ok else (jsonify({'success': False, 'error': 'API key not found'}), 404)
+    flash('API key revoked.' if ok else 'Failed to revoke API key.', 'success' if ok else 'error')
     return redirect(url_for('api_gateway.list_keys'))
 
 
@@ -217,11 +221,10 @@ def toggle_webhook(webhook_id):
     from services.api_gateway import APIGatewayService
     service = APIGatewayService()
 
-    if service.toggle_webhook(webhook_id, current_user.id):
-        flash('Webhook status updated.', 'success')
-    else:
-        flash('Failed to update webhook.', 'error')
-
+    ok = bool(service.toggle_webhook(webhook_id, current_user.id))
+    if _wants_json():
+        return jsonify({'success': ok}) if ok else (jsonify({'success': False, 'error': 'Webhook not found'}), 404)
+    flash('Webhook status updated.' if ok else 'Failed to update webhook.', 'success' if ok else 'error')
     return redirect(url_for('api_gateway.list_webhooks'))
 
 
@@ -232,11 +235,10 @@ def delete_webhook(webhook_id):
     from services.api_gateway import APIGatewayService
     service = APIGatewayService()
 
-    if service.delete_webhook(webhook_id, current_user.id):
-        flash('Webhook deleted.', 'success')
-    else:
-        flash('Failed to delete webhook.', 'error')
-
+    ok = bool(service.delete_webhook(webhook_id, current_user.id))
+    if _wants_json():
+        return jsonify({'success': ok}) if ok else (jsonify({'success': False, 'error': 'Webhook not found'}), 404)
+    flash('Webhook deleted.' if ok else 'Failed to delete webhook.', 'success' if ok else 'error')
     return redirect(url_for('api_gateway.list_webhooks'))
 
 
@@ -248,11 +250,19 @@ def test_webhook(webhook_id):
     service = APIGatewayService()
 
     result = service.test_webhook(webhook_id, current_user.id)
-    if result.get('success'):
+    ok = bool(result.get('success'))
+    if ok:
+        message = None
+    elif result.get('status_code'):
+        message = f"The endpoint answered HTTP {result['status_code']}."
+    else:
+        message = result.get('error') or 'The test delivery failed.'
+    if _wants_json():
+        return jsonify({'success': ok, 'status_code': result.get('status_code'), 'error': message})
+    if ok:
         flash('Test webhook delivered successfully!', 'success')
     else:
-        flash(f'Webhook test failed: {result.get("error")}', 'error')
-
+        flash(f'Webhook test failed: {message}', 'error')
     return redirect(url_for('api_gateway.list_webhooks'))
 
 
