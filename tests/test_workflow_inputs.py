@@ -384,15 +384,20 @@ def test_execute_fills_values_into_the_prompt(authenticated_client, test_user, a
 
 
 def test_client_ip_returns_a_host_cidr_for_public_addresses_only(authenticated_client):
-    resp = authenticated_client.get('/api/workflows/client-ip',
-                                    headers={'CF-Connecting-IP': '8.8.8.8'})
-    assert resp.get_json() == {'cidr': '8.8.8.8/32'}
-    resp = authenticated_client.get('/api/workflows/client-ip',
-                                    headers={'CF-Connecting-IP': '10.0.0.5'})
-    assert resp.get_json() == {'cidr': None}
-    resp = authenticated_client.get('/api/workflows/client-ip',
-                                    headers={'CF-Connecting-IP': 'garbage'})
-    assert resp.get_json() == {'cidr': None}
+    # CF-Connecting-IP is believed only from a Cloudflare edge (src/utils/client_ip.py).
+    via_cf = {'REMOTE_ADDR': '172.70.1.2'}
+
+    def get(header):
+        return authenticated_client.get('/api/workflows/client-ip', environ_base=via_cf,
+                                        headers={'CF-Connecting-IP': header}).get_json()
+
+    assert get('8.8.8.8') == {'cidr': '8.8.8.8/32'}
+    assert get('10.0.0.5') == {'cidr': None}
+    assert get('garbage') == {'cidr': None}
+    direct = authenticated_client.get('/api/workflows/client-ip',
+                                      environ_base={'REMOTE_ADDR': '127.0.0.1'},
+                                      headers={'CF-Connecting-IP': '8.8.8.8'})
+    assert direct.get_json() == {'cidr': None}
 
 
 def test_client_ip_requires_login(client):

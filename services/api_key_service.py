@@ -4,6 +4,7 @@ API Key Management Service
 Provides API key generation, validation, and management for programmatic access.
 """
 
+from src.utils.client_ip import client_ip
 import logging
 import secrets
 import hashlib
@@ -338,7 +339,7 @@ def require_api_key(scope: str = None):
                 }), 401
 
             # Validate key
-            ip_address = request.remote_addr
+            ip_address = client_ip()
             is_valid, key_obj, error = api_key_service.validate_key(
                 api_key, required_scope=scope, ip_address=ip_address
             )
@@ -384,7 +385,7 @@ def optional_api_key():
                 api_key = request.headers.get('X-API-Key')
 
             if api_key:
-                ip_address = request.remote_addr
+                ip_address = client_ip()
                 is_valid, key_obj, _ = api_key_service.validate_key(
                     api_key, ip_address=ip_address
                 )
