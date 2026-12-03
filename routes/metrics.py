@@ -8,6 +8,7 @@ that already scopes this to internal callers the way node_exporter's
 `/init-database-secret-endpoint-12345` token gate. Prometheus's own
 `scrape_configs` support `authorization: {credentials: <token>}` natively.
 """
+from src.utils.client_ip import client_ip
 import hmac
 import os
 
@@ -31,7 +32,7 @@ def metrics():
     provided = request.headers.get('Authorization', '')
     expected = f'Bearer {token}'
     if not hmac.compare_digest(provided, expected):
-        security_logger.warning(f"Unauthorized /metrics scrape attempt from {request.remote_addr}")
+        security_logger.warning(f"Unauthorized /metrics scrape attempt from {client_ip()}")
         return Response('Unauthorized\n', status=403, mimetype='text/plain')
 
     return Response(render_metrics(), mimetype=CONTENT_TYPE_LATEST)

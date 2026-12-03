@@ -33,6 +33,7 @@ Supported JSON-RPC methods:
   ping                    Keepalive
 """
 
+from src.utils.client_ip import client_ip
 import base64
 import hashlib
 import hmac
@@ -647,7 +648,7 @@ def _authenticate() -> Optional[Dict[str, Any]]:
             return None
         # Same scope and IP allow-list rules as the developer API: MCP runs tools.
         from services.api_key_service import key_allows, key_ip_allowed
-        if not key_ip_allowed(result, request.remote_addr):
+        if not key_ip_allowed(result, client_ip()):
             logger.warning("MCP auth: API key used from an IP outside its allow-list — rejecting")
             return None
         if not key_allows(result, 'execute'):
@@ -1365,7 +1366,7 @@ def oauth_authorize():
 
         # Correct password, no 2FA: reset the shared failed-attempt counter,
         # mirroring /login's own success path.
-        user.update_last_login(ip_address=request.remote_addr)
+        user.update_last_login(ip_address=client_ip())
     except ValueError as e:
         return render(error=str(e))
     except Exception as e:
@@ -1407,7 +1408,7 @@ def _authorize_mfa_step(mfa_token: str, binding: str, render):
         raise _AuthorizeStepResponse(render(error='Your sign-in could not be verified. Please sign in again.'))
 
     mfa_method = user.mfa_method
-    ip_address = request.remote_addr
+    ip_address = client_ip()
 
     def code_page(error=None, message=None):
         return render(error=error, message=message, mfa_token=mfa_token,

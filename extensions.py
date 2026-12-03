@@ -9,7 +9,7 @@ import os
 from logging.handlers import RotatingFileHandler
 
 from flask_limiter import Limiter
-from flask_limiter.util import get_remote_address
+from src.utils.client_ip import client_ip
 
 # Rate limiter — app.init_app() is called in app.py
 # Redis backend persists limits across restarts; falls back to memory if Redis is unavailable.
@@ -23,7 +23,8 @@ except Exception:
     _limiter_storage = 'memory://'
 
 limiter = Limiter(
-    key_func=get_remote_address,
+    # Keyed on the visitor, not the Cloudflare edge in front of them (src/utils/client_ip.py).
+    key_func=lambda: client_ip() or '127.0.0.1',
     default_limits=["500 per day", "100 per hour"],
     storage_uri=_limiter_storage,
 )

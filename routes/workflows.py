@@ -7,6 +7,7 @@ from flask import Blueprint, jsonify, request
 from flask_login import current_user, login_required
 
 from models import db, WorkflowTemplate, WorkflowExecution, Conversation, ChatMessage
+from src.utils.client_ip import client_ip as visitor_ip, is_trusted_proxy
 from services.workflow_inputs import render_steps, validate_inputs
 from src.utils.timeutils import utcnow
 
@@ -18,17 +19,15 @@ workflows_bp = Blueprint('workflows', __name__)
 def client_ip():
     """The caller's public IP as a CIDR, used to prefill "your IP" form fields.
 
-    Cloudflare sits in front of nginx, so request.remote_addr is a Cloudflare edge
-    address there; CF-Connecting-IP carries the real client. The value only prefills
-    the caller's own form and they confirm it, so a spoofed header can only
-    mislead the person who sent it.
+    visitor_ip() reads CF-Connecting-IP when the request came through Cloudflare.
+    The value only prefills the caller's own form and they confirm it.
     """
-    raw = (request.headers.get('CF-Connecting-IP') or request.remote_addr or '').strip()
+    raw = (visitor_ip() or '').strip()
     try:
         address = ipaddress.ip_address(raw)
     except ValueError:
         return jsonify({'cidr': None})
-    if not address.is_global:
+    if not address.is_global or is_trusted_proxy(raw):  # a Cloudflare edge is not "your IP"
         return jsonify({'cidr': None})
     return jsonify({'cidr': f'{address}/{address.max_prefixlen}'})
 
