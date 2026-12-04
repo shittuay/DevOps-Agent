@@ -8,6 +8,27 @@ from src.utils.timeutils import utcnow
 
 analytics_bp = Blueprint('analytics', __name__, url_prefix='/analytics')
 
+MAX_PERIOD_DAYS = 365  # Cost Explorer only keeps about 14 months anyway
+MAX_FORECAST_DAYS = 90
+
+
+def _period_days(name: str = 'period', default: int = 30, maximum: int = MAX_PERIOD_DAYS) -> int:
+    """Days from a query value like '30d', '24h' or '30'.
+
+    Hours round up to whole days ('24h' used to mean 24 days). Junk falls back to
+    the default and the result is clamped to 1..maximum: a non-number used to raise
+    a 500, and an unbounded value reached timedelta and Cost Explorer as-is.
+    """
+    raw = (request.args.get(name) or '').strip().lower()
+    try:
+        if raw.endswith('h'):
+            days = -(-int(raw[:-1]) // 24)
+        else:
+            days = int(raw[:-1] if raw.endswith('d') else raw)
+    except ValueError:
+        days = default
+    return max(1, min(days, maximum))
+
 
 @analytics_bp.route('/')
 @login_required
@@ -38,8 +59,7 @@ def api_dashboard_data():
     from services.analytics_service import AnalyticsService
     service = AnalyticsService(current_user.id)
 
-    period = request.args.get('period', '30d')
-    days = int(period.rstrip('dh')) if period[-1] in ('d', 'h') else 30
+    days = _period_days()
 
     data = service.get_dashboard_metrics(days=days)
     return jsonify(data)
@@ -52,8 +72,7 @@ def api_cost_summary():
     from services.analytics_service import AnalyticsService
     service = AnalyticsService(current_user.id)
 
-    period = request.args.get('period', '30d')
-    days = int(period.rstrip('dh'))
+    days = _period_days()
 
     start_date = utcnow() - timedelta(days=days)
     end_date = utcnow()
@@ -69,7 +88,7 @@ def api_cost_forecast():
     from services.analytics_service import AnalyticsService
     service = AnalyticsService(current_user.id)
 
-    days = int(request.args.get('days', 30))
+    days = _period_days('days', maximum=MAX_FORECAST_DAYS)
     forecast = service.forecast_costs(days)
     return jsonify(forecast)
 
@@ -81,8 +100,7 @@ def api_costs_by_service():
     from services.analytics_service import AnalyticsService
     service = AnalyticsService(current_user.id)
 
-    period = request.args.get('period', '30d')
-    days = int(period.rstrip('dh'))
+    days = _period_days()
 
     start_date = utcnow() - timedelta(days=days)
     end_date = utcnow()
@@ -98,8 +116,7 @@ def api_costs_by_resource():
     from services.analytics_service import AnalyticsService
     service = AnalyticsService(current_user.id)
 
-    period = request.args.get('period', '30d')
-    days = int(period.rstrip('dh'))
+    days = _period_days()
 
     start_date = utcnow() - timedelta(days=days)
     end_date = utcnow()
@@ -122,11 +139,8 @@ def api_performance_metrics():
     from services.analytics_service import TimeRange
     if period.endswith('h'):
         time_range = TimeRange.HOUR if period == '1h' else TimeRange.DAY
-    elif period.endswith('d'):
-        days = int(period[:-1])
-        time_range = TimeRange.WEEK if days <= 7 else TimeRange.MONTH
     else:
-        time_range = TimeRange.MONTH
+        time_range = TimeRange.WEEK if _period_days(default=30) <= 7 else TimeRange.MONTH
 
     # Map metric alias to cached series names
     metric_map = {'cpu': 'resource_count', 'memory': 'resource_count', 'cost': 'daily_cost'}
@@ -157,8 +171,7 @@ def api_resource_trends():
     from services.analytics_service import AnalyticsService
     service = AnalyticsService(current_user.id)
 
-    period = request.args.get('period', '30d')
-    days = int(period.rstrip('dh'))
+    days = _period_days()
 
     start_date = utcnow() - timedelta(days=days)
     end_date = utcnow()
@@ -183,8 +196,7 @@ def api_deployment_stats():
     from services.analytics_service import AnalyticsService
     service = AnalyticsService(current_user.id)
 
-    period = request.args.get('period', '30d')
-    days = int(period.rstrip('dh'))
+    days = _period_days()
 
     data = service.get_deployment_stats(days=days)
     return jsonify(data)
@@ -202,8 +214,7 @@ def api_export_data():
 
     export_type = request.args.get('type', 'costs')
     format_type = request.args.get('format', 'json')
-    period = request.args.get('period', '30d')
-    days = int(period.rstrip('dh'))
+    days = _period_days()
 
     start_date = utcnow() - timedelta(days=days)
     end_date = utcnow()
@@ -220,11 +231,11 @@ def api_export_data():
         import io
 
         output = io.StringIO()
-        if isinstance(data, dict) and 'daily_costs' in data:
-            writer = csv.DictWriter(output, fieldnames=['date', 'cost'])
-            writer.writeheader()
-            for item in data.get('daily_costs', []):
-                writer.writerow(item)
+        if isinstance(data, dict) and 'trend' in data:
+            writer = csv.writer(output)
+            writer.writerow(['date', 'cost'])
+            for item in data.get('trend', []):
+                writer.writerow([item.get('timestamp'), item.get('value')])
         else:
             writer = csv.writer(output)
             writer.writerow(['metric', 'value'])
@@ -272,12 +283,8 @@ def api_tool_usage():
     from models import db, UsageLog
     from sqlalchemy import func
 
-    try:
-        period = int(request.args.get('period', '30').rstrip('dh'))
-    except ValueError:
-        period = 30
-    period = max(1, min(period, 365))
-    limit = max(1, min(int(request.args.get('limit', 20)), 100))
+    period = _period_days()
+    limit = max(1, min(request.args.get('limit', 20, type=int) or 20, 100))
 
     since = utcnow() - timedelta(days=period)
 
@@ -339,11 +346,7 @@ def api_conversion_funnel():
     from models import db, ConversionEvent
     from sqlalchemy import func
 
-    try:
-        period = int(request.args.get('period', '30').rstrip('dh'))
-    except ValueError:
-        period = 30
-    period = max(1, min(period, 365))
+    period = _period_days()
     since = utcnow() - timedelta(days=period)
 
     rows = (
