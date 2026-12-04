@@ -54,6 +54,25 @@ def _org_scoped_change_query(query):
     return query.filter(InfrastructureChange.user_id.in_(visible))
 
 
+def _change_row(c, with_requester: bool = True) -> dict:
+    """One InfrastructureChange as an approvals-list row (queue, history, mine)."""
+    details = c.change_details or {}
+    label = f"{c.action_type} {c.resource_type}" + (f" ({c.resource_name})" if c.resource_name else '')
+    row = {
+        '_type': 'change',
+        'id': c.id,
+        'tool_name': label,
+        'risk_level': details.get('risk_level', 'medium'),
+        'risk_reason': c.title,
+        'created_at': c.created_at.isoformat() + 'Z',
+    }
+    if with_requester:
+        requester = User.query.get(c.user_id)
+        row['requester_id'] = c.user_id
+        row['requester_name'] = requester.username if requester else 'Unknown'
+    return row
+
+
 def _pending_changes_for_reviewer():
     from services.approval_service import can_review_change
     rows = _org_scoped_change_query(InfrastructureChange.query.filter_by(status='pending'))
@@ -77,22 +96,7 @@ def get_pending():
 
     # Manually-submitted change requests awaiting human approval
     for c in _pending_changes_for_reviewer():
-        details = c.change_details or {}
-        requester = User.query.get(c.user_id)
-        tool_label = f"{c.action_type} {c.resource_type}"
-        if c.resource_name:
-            tool_label += f" ({c.resource_name})"
-        result.append({
-            '_type': 'change',
-            'id': c.id,
-            'requester_id': c.user_id,
-            'requester_name': requester.username if requester else 'Unknown',
-            'tool_name': tool_label,
-            'risk_level': details.get('risk_level', 'medium'),
-            'risk_reason': c.title,
-            'created_at': c.created_at.isoformat() + 'Z',
-            'description': c.description,
-        })
+        result.append({**_change_row(c), 'description': c.description})
 
     result.sort(key=lambda x: x['created_at'])
     return jsonify(result)
@@ -187,16 +191,9 @@ def get_mine():
                    .filter_by(user_id=current_user.id, status='pending')
                    .order_by(InfrastructureChange.created_at.asc()).all())
     for c in own_changes:
-        details = c.change_details or {}
-        label = f"{c.action_type} {c.resource_type}" + (f" ({c.resource_name})" if c.resource_name else '')
         result.append({
-            '_type': 'change',
-            'id': c.id,
-            'tool_name': label,
-            'risk_level': details.get('risk_level', 'medium'),
-            'risk_reason': c.title,
+            **_change_row(c, with_requester=False),
             'status': c.status,
-            'created_at': c.created_at.isoformat() + 'Z',
             'can_confirm': approval_service.can_confirm_own_change(c, current_user),
         })
     return jsonify(result)
@@ -230,7 +227,7 @@ def history_page():
 @_reviewer_required
 def get_history():
     status_filter = request.args.get('status', 'all')
-    limit = min(int(request.args.get('limit', 100)), 500)
+    limit = max(1, min(request.args.get('limit', 100, type=int) or 100, 500))
 
     # Agent approval requests (non-pending), scoped to this approver's organization(s)
     query = ApprovalRequest.query.filter(ApprovalRequest.status != 'pending')
@@ -258,22 +255,10 @@ def get_history():
             cq = cq.filter(InfrastructureChange.status == 'rejected')
         changes = cq.order_by(InfrastructureChange.created_at.desc()).limit(limit).all()
         for c in changes:
-            details = c.change_details or {}
-            requester = User.query.get(c.user_id)
             approver = User.query.get(c.approver_id) if c.approver_id else None
-            tool_label = f"{c.action_type} {c.resource_type}"
-            if c.resource_name:
-                tool_label += f" ({c.resource_name})"
             result.append({
-                '_type': 'change',
-                'id': c.id,
-                'requester_id': c.user_id,
-                'requester_name': requester.username if requester else 'Unknown',
-                'tool_name': tool_label,
-                'risk_level': details.get('risk_level', 'medium'),
-                'risk_reason': c.title,
+                **_change_row(c),
                 'status': c.status,
-                'created_at': c.created_at.isoformat() + 'Z',
                 'decided_at': (c.approved_at.isoformat() + 'Z') if c.approved_at else None,
                 'approver_name': approver.username if approver else None,
                 'approver_note': c.approval_comment,

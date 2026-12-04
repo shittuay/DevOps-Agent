@@ -2354,6 +2354,20 @@ non-numeric deltas (one used to 500 the whole summary). It also sends the transc
 Anthropic, so it is now in `AI_ENDPOINTS` and the app's consent screen. Guard:
 `tests/test_learning_summary_hardening.py`.
 
+2026-12-04 scheduled review: **a chat artifact can only point at the caller's own conversation
+and message** (`routes/artifacts._check_links`). `POST /api/chat/artifacts` stored any
+`conversation_id`/`message_id`; message ids are sequential, and `delete_conversation` removes only
+its owner's artifacts, so one row pinned to someone else's message made their conversation delete
+fail (FK, 500). Analytics query values go through one `_period_days()` (was eight copies: junk gave a
+500, "24h" meant 24 days, nothing was capped; now 1..365, forecast 1..90), and the CSV export writes
+the cost trend (it looked for a `daily_costs` key that never exists). `/api/approvals` builds change
+rows with one `_change_row()` (three copies) and `?limit=` no longer 500s. Guard:
+`tests/test_review_2026_12_04.py`. Noted, not changed: no page calls the Artifacts API (the
+"Artifacts panel" above has no frontend); drift scans and baseline capture need the platform
+`approver` role, so ordinary users can't scan their own account; and
+`test_changes_page_stats.py::test_unfiltered_status_lists_every_change` fails under `-n 4` when
+other tests leave changes behind (passes alone).
+
 ### Known gaps found by the 2026-10-14 docs audit (not yet fixed)
 
 - **`docker-compose.yml`'s `app` service has `build: .` but there is no Dockerfile.**
