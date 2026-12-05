@@ -285,7 +285,7 @@ def api_delete_baseline(resource_type: str, resource_id: str):
 @approver_required
 def api_import_terraform():
     """API: Import baselines from Terraform state."""
-    data = request.get_json()
+    data = request.get_json(silent=True)
 
     if not data:
         return jsonify({'success': False, 'error': 'No data provided'}), 400
@@ -294,12 +294,12 @@ def api_import_terraform():
         return jsonify({'success': False, 'error': 'Terraform state required'}), 400
 
     service = get_drift_service()
-    initial_count = service.get_baseline_count(current_user.id)
-
-    service.import_terraform_state(current_user.id, data['state'])
+    try:
+        imported = service.import_terraform_state(current_user.id, data['state'])
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
 
     new_count = service.get_baseline_count(current_user.id)
-    imported = new_count - initial_count
 
     logger.info(f"Terraform state imported by {current_user.email}: {imported} resources")
 

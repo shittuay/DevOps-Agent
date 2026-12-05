@@ -203,29 +203,113 @@ class DriftDetectionService:
         if deleted:
             logger.info(f"Baseline removed: {resource_type.value}:{resource_id}")
 
-    def import_terraform_state(self, user_id: int, state_data: dict):
-        """Import baselines from Terraform state."""
-        resources = state_data.get('resources', [])
+    def import_terraform_state(self, user_id: int, state_data: dict) -> int:
+        """Import baselines from Terraform state. Returns the number imported.
 
+        Each resource's attributes are projected onto the same key set a scan
+        reads back (`_terraform_expected_config`). Storing the raw attributes
+        made every key a scan doesn't produce (ami, arn, user_data, ...) show
+        up as a "removed property" on every scan, and stored secrets such as an
+        RDS `password` in the baseline, which the report then printed as the
+        "expected value".
+        """
+        if not isinstance(state_data, dict):
+            raise ValueError('Terraform state must be a JSON object')
+        resources = state_data.get('resources') or []
+        if not isinstance(resources, list):
+            raise ValueError("Terraform state 'resources' must be a list")
+
+        imported = 0
         for resource in resources:
+            if not isinstance(resource, dict):
+                continue
             resource_type = self._map_terraform_type(resource.get('type', ''))
             if not resource_type:
                 continue
 
-            for instance in resource.get('instances', []):
-                attributes = instance.get('attributes', {})
-                resource_id = attributes.get('id', attributes.get('arn', ''))
+            for instance in resource.get('instances') or []:
+                attributes = (instance or {}).get('attributes') or {}
+                if not isinstance(attributes, dict):
+                    continue
+                resource_id = self._terraform_resource_id(resource_type, attributes)
+                if not resource_id:
+                    continue
+                tags = attributes.get('tags') if isinstance(attributes.get('tags'), dict) else {}
+                self.add_baseline(user_id, BaselineResource(
+                    resource_type=resource_type,
+                    resource_id=resource_id,
+                    resource_name=resource.get('name') or resource_id,
+                    expected_config=self._terraform_expected_config(resource_type, attributes),
+                    tags=tags,
+                ))
+                imported += 1
 
-                if resource_id:
-                    self.add_baseline(user_id, BaselineResource(
-                        resource_type=resource_type,
-                        resource_id=resource_id,
-                        resource_name=resource.get('name', resource_id),
-                        expected_config=attributes,
-                        tags=attributes.get('tags', {})
-                    ))
+        logger.info(f"Imported {imported} resources from Terraform state")
+        return imported
 
-        logger.info(f"Imported {self.get_baseline_count(user_id)} resources from Terraform state")
+    @staticmethod
+    def _terraform_resource_id(resource_type: ResourceType, attrs: dict) -> str:
+        """The id a scan looks the resource up by. For aws_db_instance, provider
+        v5+ sets `id` to the dbi- resource id, but describe_db_instances needs
+        the identifier, so a lookup by `id` reported the database as removed."""
+        if resource_type == ResourceType.RDS_INSTANCE:
+            return attrs.get('identifier') or attrs.get('id') or ''
+        if resource_type == ResourceType.S3_BUCKET:
+            return attrs.get('bucket') or attrs.get('id') or ''
+        return attrs.get('id') or attrs.get('arn') or ''
+
+    @staticmethod
+    def _terraform_expected_config(resource_type: ResourceType, attrs: dict) -> dict:
+        """Map Terraform attributes onto the `_normalize_*` key shape. Only keys
+        the state actually sets are kept: a baseline is a subset of pinned
+        properties, so an absent key is "not pinned", never "expected None"."""
+        def first(value):
+            return value[0] if isinstance(value, list) and value and isinstance(value[0], dict) else {}
+
+        config: dict = {}
+        if resource_type == ResourceType.EC2_INSTANCE:
+            config = {
+                'id': attrs.get('id'),
+                'instance_type': attrs.get('instance_type'),
+                'state': attrs.get('instance_state'),
+                'security_groups': attrs.get('vpc_security_group_ids'),
+                'tags': attrs.get('tags'),
+            }
+        elif resource_type == ResourceType.EC2_SECURITY_GROUP:
+            ingress = None
+            if isinstance(attrs.get('ingress'), list):
+                ingress = []
+                for rule in attrs['ingress']:
+                    if not isinstance(rule, dict):
+                        continue
+                    for cidr in (rule.get('cidr_blocks') or []) + (rule.get('ipv6_cidr_blocks') or []):
+                        ingress.append({'port': rule.get('from_port'), 'cidr': cidr})
+            config = {
+                'id': attrs.get('id'),
+                'name': attrs.get('name'),
+                'vpc_id': attrs.get('vpc_id'),
+                'ingress': ingress,
+            }
+        elif resource_type == ResourceType.S3_BUCKET:
+            versioning = first(attrs.get('versioning'))
+            sse = first(first(first(attrs.get('server_side_encryption_configuration')).get('rule'))
+                        .get('apply_server_side_encryption_by_default'))
+            config = {
+                'name': attrs.get('bucket') or attrs.get('id'),
+                'versioning': versioning.get('enabled') if 'enabled' in versioning else None,
+                'encryption': sse.get('sse_algorithm'),
+            }
+        elif resource_type == ResourceType.RDS_INSTANCE:
+            config = {
+                'id': attrs.get('identifier') or attrs.get('id'),
+                'engine': attrs.get('engine'),
+                'engine_version': attrs.get('engine_version_actual') or attrs.get('engine_version'),
+                'instance_class': attrs.get('instance_class'),
+                'publicly_accessible': attrs.get('publicly_accessible'),
+                'storage_encrypted': attrs.get('storage_encrypted'),
+                'multi_az': attrs.get('multi_az'),
+            }
+        return {k: v for k, v in config.items() if v is not None}
 
     def _map_terraform_type(self, tf_type: str) -> Optional[ResourceType]:
         """Map Terraform resource type to internal type.

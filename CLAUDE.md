@@ -2265,6 +2265,16 @@ A full read-only review found five issues the owner asked to fix first (CLAUDE_R
 
 2026-11-13 scheduled review: `/api/learning/session-summary` sends the chat transcript to Anthropic but was missing from `ai_consent.AI_ENDPOINTS`, so the iPhone app could reach it before the user agreed; added (server list and `ai_consent.js`, which a test now keeps in step). It also echoed `str(e)`. The Groq fallback `ModelConfig` was copied four times; use `chat_service.groq_fallback_model_config()`. The app's notification-link check now refuses backslashes.
 
+2026-12-05 scheduled review: **Drift's Terraform import keeps only what a scan reads.**
+`import_terraform_state()` stored raw tfstate attributes, so every key a scan doesn't produce
+(ami, arn, user_data...) was a "removed property" on every scan, and secrets such as an
+`aws_db_instance` `password` were stored and printed as the expected value. It now maps
+attributes onto the `_normalize_*` key shape (`_terraform_expected_config`), keys RDS by
+`identifier` (provider v5's `id` is the dbi- resource id, which describe_db_instances can't find)
+and returns the count; a non-object state is a 400. Budget-alert and notification-channel PUTs
+now validate like their POSTs (`_parse_budget_threshold`, which also rejects NaN/inf on create);
+skills can only be toggled for built-in ids. Guard: `tests/test_review_2026_12_05.py`.
+
 2026-10-25 and 2026-10-29 scheduled reviews: `_is_safe_redirect` rejects scheme-without-host (`http:/evil.com`), backslashes and control characters; `terraform_apply` refuses a dash-leading `plan_file`; `/api/run-migration` is admin-only. Guards: `tests/test_safe_redirect.py`, `tests/test_review_2026_10_25.py`.
 2026-11-12 daily review: MCP OAuth requires PKCE S256 for every client, the built-in one included (its secret is published); `/token` refuses a code stored without a challenge and a `redirect_uri` that differs from the authorize request. Guard: `tests/test_mcp_oauth_pkce_required.py`.
 

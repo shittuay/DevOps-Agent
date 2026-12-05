@@ -2514,22 +2514,21 @@ def manage_notification_channel(channel_id):
         db.session.commit()
         return jsonify({'success': True})
 
-    data = request.get_json()
-    if 'is_active' in data:
-        channel.is_active = data['is_active']
-    if 'notify_changes' in data:
-        channel.notify_changes = data['notify_changes']
-    if 'notify_security' in data:
-        channel.notify_security = data['notify_security']
-    if 'notify_cost' in data:
-        channel.notify_cost = data['notify_cost']
-    if 'notify_incidents' in data:
-        channel.notify_incidents = data['notify_incidents']
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Send a JSON object'}), 400
+    for flag in ('is_active', 'notify_changes', 'notify_security', 'notify_cost', 'notify_incidents'):
+        if flag in data:
+            if not isinstance(data[flag], bool):
+                return jsonify({'error': f'{flag} must be true or false'}), 400
+            setattr(channel, flag, data[flag])
     if 'webhook_url' in data:
-        url_error = _validate_webhook_url(data['webhook_url'], channel.channel_type)
+        webhook_url = data['webhook_url'].strip() if isinstance(data['webhook_url'], str) else ''
+        url_error = _validate_webhook_url(webhook_url, channel.channel_type) if webhook_url \
+            else 'Webhook URL is required'
         if url_error:
             return jsonify({'error': url_error}), 400
-        channel.webhook_url = data['webhook_url']
+        channel.webhook_url = webhook_url
 
     db.session.commit()
     return jsonify({'success': True, 'channel': channel.to_dict()})
@@ -2594,6 +2593,18 @@ def test_notification_channel(channel_id):
         return jsonify({'success': False, 'error': str(e)})
 
 
+def _parse_budget_threshold(value) -> float | None:
+    """A positive, finite amount, or None. NaN slipped through `<= 0` and
+    a zero/negative threshold reports "over budget" every period."""
+    try:
+        threshold = float(value)
+    except (TypeError, ValueError):
+        return None
+    if threshold != threshold or threshold in (float('inf'), float('-inf')) or threshold <= 0:
+        return None
+    return threshold
+
+
 @app.route('/api/budget-alerts', methods=['GET', 'POST'])
 @login_required
 def budget_alerts():
@@ -2606,13 +2617,10 @@ def budget_alerts():
 
     data = request.get_json(silent=True) or {}
     name = str(data.get('name') or '').strip()[:100]
-    try:
-        threshold = float(data.get('threshold_amount', 0))
-    except (TypeError, ValueError):
-        threshold = 0
+    threshold = _parse_budget_threshold(data.get('threshold_amount'))
     period = data.get('period', 'monthly')
 
-    if not name or threshold <= 0:
+    if not name or threshold is None:
         return jsonify({'error': 'Name and positive threshold amount are required'}), 400
     if period not in ('monthly', 'weekly', 'daily'):
         return jsonify({'error': 'Period must be monthly, weekly or daily'}), 400
@@ -2643,13 +2651,25 @@ def manage_budget_alert(alert_id):
         db.session.commit()
         return jsonify({'success': True})
 
-    data = request.get_json()
+    # Same rules as creation: a zero or negative threshold would report the
+    # account "over budget" every period, and a non-number broke the hourly check.
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Send a JSON object'}), 400
     if 'is_active' in data:
+        if not isinstance(data['is_active'], bool):
+            return jsonify({'error': 'is_active must be true or false'}), 400
         alert.is_active = data['is_active']
     if 'threshold_amount' in data:
-        alert.threshold_amount = data['threshold_amount']
+        threshold = _parse_budget_threshold(data['threshold_amount'])
+        if threshold is None:
+            return jsonify({'error': 'Threshold amount must be a positive number'}), 400
+        alert.threshold_amount = threshold
     if 'name' in data:
-        alert.name = data['name']
+        name = str(data['name'] or '').strip()[:100]
+        if not name:
+            return jsonify({'error': 'Name is required'}), 400
+        alert.name = name
 
     db.session.commit()
     return jsonify({'success': True, 'alert': alert.to_dict()})
