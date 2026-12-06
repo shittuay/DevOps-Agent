@@ -381,8 +381,12 @@ from routes.organizations import organizations_bp
 app.register_blueprint(organizations_bp)
 
 # Register SSO (OIDC) authentication blueprint
-from routes.sso_auth import sso_auth_bp
+from routes.sso_auth import sso_auth_bp, saml_acs
 app.register_blueprint(sso_auth_bp)
+# The IdP posts the SAML response as a cross-site form with no CSRF token, so the
+# form-CSRF hook rejected every SAML login (303 "session expired"). The signed,
+# single-use assertion is what authenticates this POST.
+csrf.exempt(saml_acs)
 
 # Register Change Governance blueprint
 from routes.changes import changes_bp

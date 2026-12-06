@@ -4301,3 +4301,23 @@ restarted. Fix: pins back to 12.3.0 / 2.8.0 and the check back to 3.10. Lesson: 
 equal the server's Python is only a guard if it is moved *after* the server, never in the same PR
 as the bump. The upgrade itself is blocked on disk space (1.4 GB free; it needs the 1.4 GB old venv
 plus 700 MB).
+
+## 2026-12-06: SAML logins rejected by the CSRF hook; assertions replayable
+
+**Symptom (found by scheduled review, reproduced with CSRF on):** `POST /auth/sso/acs` with any
+`SAMLResponse` returned 303 to `/` with "Your session expired". The IdP's form POST carries no
+`csrf_token`, and `_enforce_csrf_on_form_submissions()` (added 2026-09-19) checks every
+form-encoded POST not explicitly exempt. Every SAML SSO login failed from then on. The suite
+missed it because `tests/conftest.py` sets `WTF_CSRF_ENABLED=False`.
+
+**Second issue:** nothing recorded used assertions, so a captured `SAMLResponse` (browser history,
+proxy or access logs) signed in again until `NotOnOrAfter`, and an assertion without one never
+expired.
+
+**Fix:** `csrf.exempt(saml_acs)` in `app.py`; `saml_service.claim_assertion()` inserts
+`SamlAssertionUse(organization_id, assertion_id)` under a unique constraint before provisioning,
+refusing duplicates and assertions with no ID or expiry. The admin dry-run (`test` RelayState)
+does not claim. Guard: `tests/test_saml_acs_route.py`.
+
+**Lesson:** any endpoint that receives a cross-site form POST from a third party (IdP, payment
+provider) must be csrf-exempt by view and tested with CSRF enabled.

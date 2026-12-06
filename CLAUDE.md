@@ -2328,6 +2328,16 @@ refusal); pick one policy (refuse, or gate and allow) in a reviewed change.
 Still open (not fixed): login messages reveal which accounts exist; sandbox mode is ignored on
 `api/v1` and `/v1/agent`. Checked 2026-11-19 and no longer open: the map's `esc()` escapes quotes,
 `query_bigquery` is classified (11-14), MCP PKCE (11-12), Settings > Learning XSS (11-11).
+2026-12-06 scheduled review: **SAML SSO logins work and each assertion is single-use.** The
+IdP posts `SAMLResponse` to `/auth/sso/acs` as a cross-site form with no CSRF token, and the
+form-CSRF hook rejected it (303 "session expired"), so no SAML login could finish since
+2026-09-19; conftest turns CSRF off, so `tests/test_saml.py` never noticed. `app.py` now
+`csrf.exempt(saml_acs)` (that one view only; the OIDC callback is a GET). Signed assertions were
+also replayable until they expired: `saml_service.claim_assertion()` records each assertion ID in
+`SamlAssertionUse` (unique per organization, so safe across workers, purged after expiry) and
+refuses a second use or an assertion with no ID/`NotOnOrAfter`. `Identity` gained
+`assertion_id`/`expires_at` (SAML only). Guard: `tests/test_saml_acs_route.py` (runs with CSRF on).
+
 2026-11-16 scheduled review: **the read escape hatches refuse secret-returning calls.**
 `aws_api_read` / `azure_api_read` / `k8s_api_read` run with no confirmation, and they would
 return Secrets Manager values, decrypted SSM parameters, STS/ECR/Redshift credentials, Windows

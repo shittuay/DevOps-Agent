@@ -274,7 +274,21 @@ def parse_and_validate_response(config: Dict, saml_response_b64: str, acs_url: s
     groups = _extract_groups(assertion, config.get('groups_attribute'))
     # SAML IdPs vouch for the identity; treat the email as verified.
     return Identity(subject=subject, email=email.lower(), email_verified=True,
-                    name=name, provider='saml', groups=groups)
+                    name=name, provider='saml', groups=groups,
+                    assertion_id=(assertion.get('ID') or '').strip() or None,
+                    expires_at=_assertion_expiry(assertion))
+
+
+def _assertion_expiry(assertion) -> Optional[datetime]:
+    """The earliest NotOnOrAfter in the assertion (Conditions or bearer data)."""
+    times = []
+    conditions = assertion.find('saml:Conditions', NS)
+    if conditions is not None:
+        times.append(_parse_dt(conditions.get('NotOnOrAfter')))
+    for scd in assertion.findall('.//saml:SubjectConfirmation/saml:SubjectConfirmationData', NS):
+        times.append(_parse_dt(scd.get('NotOnOrAfter')))
+    times = [t for t in times if t]
+    return min(times) if times else None
 
 
 def _extract_groups(assertion, groups_attr: Optional[str]) -> list:
@@ -307,3 +321,29 @@ def sp_metadata(sp_entity_id: str, acs_url: str) -> str:
         f'Location="{_xml_attr(acs_url)}" index="0" isDefault="true"/>'
         '</md:SPSSODescriptor></md:EntityDescriptor>'
     )
+
+
+def claim_assertion(org_id: int, identity: Identity) -> None:
+    """Record a SAML assertion as used, refusing one that was already used.
+
+    Call only for a real login (not the admin dry-run). The unique constraint on
+    (organization_id, assertion_id) makes this safe across gunicorn workers.
+    """
+    from sqlalchemy.exc import IntegrityError
+    from models import db, SamlAssertionUse
+
+    if not identity.assertion_id or not identity.expires_at:
+        raise SSOError("SAML assertion has no ID or expiry, so it can't be accepted")
+    now = utcnow()
+    try:
+        SamlAssertionUse.query.filter(SamlAssertionUse.expires_at < now - _CLOCK_SKEW).delete(
+            synchronize_session=False)
+        db.session.add(SamlAssertionUse(organization_id=org_id,
+                                        assertion_id=identity.assertion_id[:255],
+                                        expires_at=identity.expires_at + _CLOCK_SKEW))
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        logger.warning("SAML assertion replay refused for org %s", org_id)
+        raise SSOError("This sign-in link was already used. Please sign in again.")
+
