@@ -2313,6 +2313,19 @@ download, never stored. GCP needs nothing: Secret Manager's `access` is not a re
 `gcp_api_read` already refuses it. Add an operation to `_AWS_SECRET_READS` when a new credential-returning
 read turns up. Guard: `tests/test_api_read_secret_gate.py`.
 
+2026-12-07 scheduled review: **API-key allow-lists compare addresses, not substrings.**
+`key_ip_allowed` used `ip in allowed_ips`; `/api/v1/api-keys` stored whatever JSON it got, so a
+string allow-list `"11.22.33.44"` let `1.22.33.4` in. It now parses entries as IPs/CIDR networks
+(a string is comma-separated entries) and refuses everyone if no entry parses. `/api/v1/api-keys`
+POST/PATCH validate through `normalize_allowed_ips()` / `normalize_rate_limit()` (1..100000, the
+Settings form's bounds), name, `expires_days` (1..365) and scopes (now incl. `agent`), all before
+changing anything; `/api/v1/users/me` PATCH applies the `/profile` form's rules (hex colour,
+string lengths, language code). `/api/dashboard/sync/status/<task_id>` answers only for task ids
+queued in the caller's session and no longer echoes exception text. Guard:
+`tests/test_review_2026_12_07.py`. Noted, not changed: `routes/api_gateway.create_key` still
+clamps `rate_limit` inline (could use `normalize_rate_limit`); `/api/v1/resources/sync` calls
+Celery `.delay()` with no fallback, though production runs no Celery worker.
+
 2026-11-25 scheduled review: the 11-16, 11-18 and 11-19 fixes above were written in parallel
 and merged together on 11-22, which left **two refusal checks per tool** and turned main's CI
 red (the 11-18 AWS check ran first and returned no `error_code`, which the 11-16 tests require).
