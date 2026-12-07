@@ -376,7 +376,9 @@ jobs:
     name: Deploy to EC2
     runs-on: ubuntu-latest
     needs: [status-check]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Off when the site runs on the home PC (repo variable DEPLOY_TARGET=home): that
+    # machine pulls main itself once "All Checks Passed" is green (deploy/home/update.sh).
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_TARGET != 'home'
     # Serialize deploys so two overlapping runs can never race each other's
     # SSM script on the same box — see the reset target below for why this
     # matters together with pinning to a specific commit.

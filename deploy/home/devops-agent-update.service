@@ -1,0 +1,8 @@
+[Unit]
+Description=DevOps Agent: deploy main after its CI has passed
+After=network-online.target devops-agent.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/devops-agent-update

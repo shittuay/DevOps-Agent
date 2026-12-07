@@ -1798,6 +1798,31 @@ GitHub Actions workflows live in `.github/workflows/`:
 Note: a feature-branch push does NOT trigger `ci.yml`'s scan (only `main`/`develop`
 do). The scheduled scan is the only timer-based scan.
 
+### Home PC hosting (2026-12-04, owner decision; prepared, not yet cut over)
+
+To save the EC2 cost while there is no revenue, the site can run from the owner's Windows
+PC: WSL Ubuntu 22.04 (Python 3.10, so `server-python-check` stays on 3.10), the same
+gunicorn unit as `devops-agent.service` but bound to localhost under user `devopsagent`, and
+a Cloudflare Tunnel for the domain. Guide: `docs/home-pc-migration.md`; scripts:
+`deploy/home/`. Load-bearing details:
+- **The app's own AWS identity** was the EC2 instance role; at home it is IAM user
+  `devops-agent-home` (`deploy/home/iam-policy.json`: AssumeRole, GetCallerIdentity, the two
+  secrets, backup PutObject). This works only because customer roles trust
+  `arn:aws:iam::188046727805:root`, the whole account. Don't narrow that principal to a role.
+- **Deploys pull:** `deploy/home/update.sh` (systemd timer, 5 min) deploys `origin/main` only
+  when that commit's "All Checks Passed" check is `success`, rolls back on a failed `/health`
+  (probed with `X-Forwarded-Proto: https`, else it answers a redirect), and never retries a
+  release that failed. **Renaming the `status-check` job's name breaks home deploys.** No
+  self-hosted runner: the repo is public. The EC2 `deploy` job is skipped when the repo
+  variable `DEPLOY_TARGET=home` is set.
+- **Trial mode** (`devops-agent.service.d/trial.conf`, `DISABLE_SCHEDULER=1`) until cutover:
+  two running copies would each send every scheduled email.
+- `gunicorn.conf.py` logs the X-Forwarded-For chain first: behind nginx or the tunnel the
+  peer address is always 127.0.0.1, and rate limits/lockouts key on the forwarded one. Not yet
+  verified that cloudflared passes the visitor's IP (guide step 6.5 checks before going live).
+- Guard: `tests/test_home_deploy.py`. The setup, restore and update scripts were run against a
+  real Postgres and a local git repo here, not on a Windows PC.
+
 ### Required GitHub Secrets for Deploy
 
 | Secret | Used by | Purpose |
