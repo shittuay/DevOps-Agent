@@ -165,11 +165,19 @@ def policy_actions(policy: Dict[str, Any]) -> list:
             ([st['Action']] if isinstance(st.get('Action'), str) else st.get('Action', []))]
 
 
+_SENSITIVE_ACTIONS_LOWER = frozenset(a.lower() for a in SENSITIVE_ACTIONS)
+_READ_WILDCARDS_LOWER = tuple(w.lower() for w in _READ_WILDCARDS)
+
+
 def is_sensitive(action: str) -> bool:
-    if action.startswith(SENSITIVE_PREFIXES) or action in SENSITIVE_ACTIONS:
+    """IAM matches actions case-insensitively and treats both '*' and '?' as wildcards,
+    so this check does too: 'IAM:CreateUser' or 'secretsmanager:GetSecretValu?' would
+    otherwise pass as harmless and be self-granted."""
+    a = (action or '').strip().lower()
+    if a.startswith(SENSITIVE_PREFIXES) or a in _SENSITIVE_ACTIONS_LOWER:
         return True
-    if '*' in action:
-        return action.partition(':')[2] not in _READ_WILDCARDS
+    if '*' in a or '?' in a:
+        return a.partition(':')[2] not in _READ_WILDCARDS_LOWER
     return False
 
 
@@ -339,10 +347,30 @@ def _put_self_policy(user_id: int, principal: Dict, policy: Dict) -> None:
     except Exception as e:
         if 'NoSuchEntity' not in str(e):
             raise
-    new = policy['Statement'][0]
+    new = _merge_statement(existing.get('Statement', []), policy['Statement'][0])
     stmts = [s for s in existing.get('Statement', []) if s.get('Sid') != new['Sid']] + [new]
     iam.put_role_policy(RoleName=principal['name'], PolicyName=GRANTED_POLICY_NAME,
                         PolicyDocument=json.dumps({'Version': '2012-10-17', 'Statement': stmts}))
+
+
+def _as_list(value) -> list:
+    if value is None:
+        return []
+    return [value] if isinstance(value, str) else list(value)
+
+
+def _merge_statement(existing_stmts: list, new: Dict[str, Any]) -> Dict[str, Any]:
+    """The Sid is derived from the action only, so a grant for a second resource (stop
+    instance B after instance A) shares the Sid of the first. Replacing it would
+    silently revoke the earlier grant; union the actions and resources instead."""
+    old = next((s for s in existing_stmts if s.get('Sid') == new['Sid']), None)
+    if old is None:
+        return new
+    actions = list(dict.fromkeys(_as_list(old.get('Action')) + _as_list(new.get('Action'))))
+    resources = list(dict.fromkeys(_as_list(old.get('Resource')) + _as_list(new.get('Resource'))))
+    if '*' in resources:
+        resources = ['*']
+    return {**new, 'Action': actions, 'Resource': resources[0] if len(resources) == 1 else resources}
 
 
 RETRY_DELAYS = (0, 5, 10)  # IAM changes take a few seconds to reach every region

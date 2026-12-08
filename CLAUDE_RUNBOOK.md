@@ -4301,3 +4301,20 @@ restarted. Fix: pins back to 12.3.0 / 2.8.0 and the check back to 3.10. Lesson: 
 equal the server's Python is only a guard if it is moved *after* the server, never in the same PR
 as the bump. The upgrade itself is blocked on disk space (1.4 GB free; it needs the 1.4 GB old venv
 plus 700 MB).
+
+
+## 2026-12-08 scheduled review: self-grant revoked earlier grants
+
+`services/aws_permissions._put_self_policy()` merged a new statement into the role's
+`DevOpsAgentGrantedPermissions` inline policy by dropping any existing statement with the same
+Sid and appending the new one. The Sid is built from the action only (`build_policy`), while a
+modify-type action keeps the specific resource ARN AWS named. So approving "ec2:StopInstances on
+instance B" removed the earlier approved grant for instance A, with no message; the next
+stop of A was refused again and filed another request. Fixed by `_merge_statement()`, which
+unions Action and Resource lists under the shared Sid (`*` absorbs specific ARNs).
+
+Hardening in the same change: `is_sensitive()` compared actions case-sensitively and only
+treated `*` as a wildcard. IAM matches actions case-insensitively and supports `?`, so
+`IAM:CreateUser` or `secretsmanager:GetSecretValu?` would have read as harmless. Not reachable
+today (actions come from AWS's own error text, and the permissions boundary still denies
+them), but the self-grant gate should not depend on that. Guard: `tests/test_review_2026_12_08.py`.

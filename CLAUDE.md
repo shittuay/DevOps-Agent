@@ -2544,6 +2544,11 @@ policy and ask the account owner yes/no, then retry. `services/aws_permissions.p
   to S3** (`docs/iam-policies.md`); the live quick-create link serves the old template until then.
   The update-stack commands deliberately omit `AllowSelfGrant` (UsePreviousValue fails on
   stacks made before it existed; omitting resets to the safe `No`).
+- **Self-grant merges, never replaces (2026-12-08).** A statement's Sid comes from the action
+  alone, so a grant for a second resource (stop instance B after A) used to replace the first
+  and silently revoke it. `_merge_statement()` unions actions and resources under that Sid
+  (`*` wins). `is_sensitive()` now matches like IAM does: case-insensitive, `?` treated as a
+  wildcard like `*`. Guard: `tests/test_review_2026_12_08.py`.
 - Tests: `tests/test_aws_permission_requests.py`, `tests/test_iam_policies.py`.
 
 ### Signup source and sandbox-first onboarding (2026-10-15)
