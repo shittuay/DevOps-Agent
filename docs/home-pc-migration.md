@@ -165,8 +165,10 @@ still doing those.
    sudo tail -5 /var/log/devops-agent-access.log
    ```
 
-   The first field is the forwarded address the app uses for rate limits and lockouts
-   (the second is always `127.0.0.1`). The **last** address in that first field must be
+   The first field is the forwarded address the app uses for rate limits and lockouts.
+   The second is the address the app ended up with: `127.0.0.1` for a local `curl`, and
+   the same address as the first field for a request through the tunnel (the app's
+   ProxyFix rewrites it before the line is written). The **last** address in that first field must be
    your phone's public IP. If it's `-`, `127.0.0.1` or a Cloudflare address, stop here: the
    app's proxy settings need a change before going live.
 6. Delete the trial dump: `rm ~/trial.dump`.
@@ -190,13 +192,23 @@ Set `SERVER` and `DB` as at the start of step 6 if this is a new terminal.
    ```bash
    sudo bash restore.sh ~/final.dump          # again: no "Unreadable" line
    sudo rm /etc/systemd/system/devops-agent.service.d/trial.conf
-   sudo systemctl daemon-reload && sudo systemctl start devops-agent
+   sudo systemctl daemon-reload && sudo systemctl restart devops-agent
    ```
 
-3. **Point the domain at the tunnel.** Cloudflare → DNS: note the existing records for
-   `devopsagent.io` and `www` that point at `13.222.47.92`, then delete them. In the
-   tunnel, add public hostnames `devopsagent.io` and `www.devopsagent.io` (if `www` existed)
-   → HTTP → `localhost:8000`, and remove `home-test`.
+   Use `restart`, not `start`: the trial copy is already running, and `start` leaves it
+   running with the scheduler still off.
+
+3. **Point the domain at the tunnel.** Cloudflare → DNS: note every record that points at
+   `13.222.47.92` (at least `devopsagent.io`, and `mcp` for the Claude connector; `www` if it
+   exists), then delete them. In the tunnel's **Published application routes** (formerly
+   "Public hostname"), add one route per name → HTTP → URL `localhost:8000` (the whole
+   `localhost:8000`; a URL of just `8000` saves as `http://8000` and returns 502). Delete
+   the `home-test` route and its DNS record.
+
+   Cloudflare normally creates a proxied CNAME for each route. If a name still doesn't
+   resolve, add it yourself: type `CNAME`, target `<tunnel id>.cfargotunnel.com`, proxied.
+   The tunnel id is on the tunnel's page, or in Ubuntu:
+   `journalctl -u cloudflared | grep -oE 'tunnelID=[0-9a-f-]{36}' | sort -u`.
 4. **Switch deploys to the PC:**
 
    ```bash
@@ -212,8 +224,20 @@ Set `SERVER` and `DB` as at the start of step 6 if this is a new terminal.
    powershell -ExecutionPolicy Bypass -File keep-wsl-running.ps1
    ```
 
+   Run it from a Windows folder (for example `C:\Users\<you>`): PowerShell refuses to run
+   it straight from `\\wsl.localhost\...` because the file isn't signed.
+
    It asks for your Windows password so the task can start before anyone signs in, and it
-   turns off sleep while plugged in.
+   turns off sleep while plugged in. Type the account's **password, not your PIN**; for a
+   Microsoft account that is the Microsoft account password. A PIN fails with "The user
+   name or password is incorrect" and no task is created.
+
+   If you have no password to give (a passwordless Microsoft account), register the task
+   to start at sign-in instead. The site is then down after a restart until you sign in:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File keep-wsl-running.ps1 -AtLogOn
+   ```
 6. Store `~/final.dump` somewhere encrypted as your fallback copy, or delete it. It holds
    every user's data.
 
