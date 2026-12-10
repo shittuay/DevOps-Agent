@@ -2290,6 +2290,15 @@ A full read-only review found five issues the owner asked to fix first (CLAUDE_R
 
 2026-11-13 scheduled review: `/api/learning/session-summary` sends the chat transcript to Anthropic but was missing from `ai_consent.AI_ENDPOINTS`, so the iPhone app could reach it before the user agreed; added (server list and `ai_consent.js`, which a test now keeps in step). It also echoed `str(e)`. The Groq fallback `ModelConfig` was copied four times; use `chat_service.groq_fallback_model_config()`. The app's notification-link check now refuses backslashes.
 
+2026-12-10 scheduled review: **notification channels validate what they store.** `channel_type`
+must be `slack` or `teams` (`NOTIFICATION_CHANNEL_TYPES` in `app.py`); it was free text, stored and
+then rendered unescaped in Settings > Notifications. A Slack URL's parsed host must be exactly
+`hooks.slack.com` (a substring test accepted `https://example.com/hooks.slack.com`). Toggles must be
+JSON booleans. The Test button now works for Teams channels, which receive alerts but were refused.
+`integration_credentials.resolve()` refuses a chat-named URL when no URL is saved (falls back to the
+provider's default host, e.g. gitlab.com) instead of sending the saved secret there. Guard:
+`tests/test_review_2026_12_10.py`.
+
 2026-10-25 and 2026-10-29 scheduled reviews: `_is_safe_redirect` rejects scheme-without-host (`http:/evil.com`), backslashes and control characters; `terraform_apply` refuses a dash-leading `plan_file`; `/api/run-migration` is admin-only. Guards: `tests/test_safe_redirect.py`, `tests/test_review_2026_10_25.py`.
 2026-11-12 daily review: MCP OAuth requires PKCE S256 for every client, the built-in one included (its secret is published); `/token` refuses a code stored without a challenge and a `redirect_uri` that differs from the authorize request. Guard: `tests/test_mcp_oauth_pkce_required.py`.
 

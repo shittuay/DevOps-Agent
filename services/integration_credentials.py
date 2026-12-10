@@ -219,10 +219,12 @@ def resolve(provider: str, user_id: Optional[int], explicit: Optional[Dict[str, 
     values = {**spec.defaults, **saved}
     if spec.url_field:
         requested = explicit.get(spec.url_field)
-        stored = saved.get(spec.url_field, '')
-        if requested and stored and not same_origin(requested, stored):
+        stored = saved.get(spec.url_field) or spec.defaults.get(spec.url_field, '')
+        # No saved URL means no origin to bind to: refuse rather than send the saved
+        # secret to whatever URL the chat named.
+        if requested and not (stored and same_origin(requested, stored)):
             raise IntegrationNotConnected(
-                f"Your saved {spec.label} credentials are for {stored}; they will not be sent to "
+                f"Your saved {spec.label} credentials are for {stored or 'no saved URL'}; they will not be sent to "
                 f"{requested}. Update the URL in Settings > Integrations if it changed.")
         if requested:
             values[spec.url_field] = requested.rstrip('/')

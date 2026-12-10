@@ -2441,14 +2441,24 @@ def get_cloud_credentials_status():
     return jsonify(result)
 
 
+NOTIFICATION_CHANNEL_TYPES = ('slack', 'teams')
+_NOTIFICATION_FLAGS = ('is_active', 'notify_changes', 'notify_security', 'notify_cost', 'notify_incidents')
+
+
 def _validate_webhook_url(webhook_url: str, channel_type: str) -> str | None:
     """Return an error string if the URL fails SSRF/validation checks, else None."""
     from src.utils.network_safety import assert_safe_external_webhook_url, UnsafeUrlError
 
-    if not webhook_url.startswith('https://'):
+    from urllib.parse import urlparse
+
+    if channel_type not in NOTIFICATION_CHANNEL_TYPES:
+        return 'Channel type must be slack or teams'
+
+    if not isinstance(webhook_url, str) or not webhook_url.startswith('https://'):
         return 'Webhook URL must use HTTPS'
 
-    if channel_type == 'slack' and 'hooks.slack.com' not in webhook_url:
+    # Compare the parsed host: a substring test accepted https://example.com/hooks.slack.com.
+    if channel_type == 'slack' and (urlparse(webhook_url).hostname or '').lower() != 'hooks.slack.com':
         return (
             'Slack webhook URL must come from hooks.slack.com — '
             'go to your Slack workspace → Apps → Incoming Webhooks to generate one'
@@ -2472,13 +2482,19 @@ def notification_channels():
         channels = UserNotificationChannel.query.filter_by(user_id=current_user.id).all()
         return jsonify({'channels': [c.to_dict() for c in channels]})
 
-    data = request.get_json()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Send a JSON object'}), 400
     channel_type = data.get('channel_type', 'slack')
-    name = data.get('name', '').strip()
-    webhook_url = data.get('webhook_url', '').strip()
+    name = str(data.get('name') or '').strip()
+    webhook_url = str(data.get('webhook_url') or '').strip()
 
     if not name or not webhook_url:
         return jsonify({'error': 'Name and webhook URL are required'}), 400
+    if len(name) > 100:
+        return jsonify({'error': 'Name must be 100 characters or fewer'}), 400
+    if any(k in data and not isinstance(data[k], bool) for k in _NOTIFICATION_FLAGS):
+        return jsonify({'error': 'Notification toggles must be true or false'}), 400
 
     url_error = _validate_webhook_url(webhook_url, channel_type)
     if url_error:
@@ -2514,22 +2530,20 @@ def manage_notification_channel(channel_id):
         db.session.commit()
         return jsonify({'success': True})
 
-    data = request.get_json()
-    if 'is_active' in data:
-        channel.is_active = data['is_active']
-    if 'notify_changes' in data:
-        channel.notify_changes = data['notify_changes']
-    if 'notify_security' in data:
-        channel.notify_security = data['notify_security']
-    if 'notify_cost' in data:
-        channel.notify_cost = data['notify_cost']
-    if 'notify_incidents' in data:
-        channel.notify_incidents = data['notify_incidents']
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Send a JSON object'}), 400
+    if any(k in data and not isinstance(data[k], bool) for k in _NOTIFICATION_FLAGS):
+        return jsonify({'error': 'Notification toggles must be true or false'}), 400
     if 'webhook_url' in data:
-        url_error = _validate_webhook_url(data['webhook_url'], channel.channel_type)
+        webhook_url = str(data['webhook_url'] or '').strip()
+        url_error = _validate_webhook_url(webhook_url, channel.channel_type)
         if url_error:
             return jsonify({'error': url_error}), 400
-        channel.webhook_url = data['webhook_url']
+        channel.webhook_url = webhook_url
+    for flag in _NOTIFICATION_FLAGS:
+        if flag in data:
+            setattr(channel, flag, data[flag])
 
     db.session.commit()
     return jsonify({'success': True, 'channel': channel.to_dict()})
@@ -2549,16 +2563,17 @@ def test_notification_channel(channel_id):
     if not channel.is_active:
         return jsonify({'success': False, 'error': 'Channel is disabled'}), 400
 
+    label = 'Teams' if channel.channel_type == 'teams' else 'Slack'
     notification = Notification(
         title='Test Notification from DevOps Agent',
-        message='Your Slack integration is working correctly. You will receive alerts here for cost findings, security scans, and infrastructure analysis.',
+        message=f'Your {label} integration is working correctly. You will receive alerts here for cost findings, security scans, and infrastructure analysis.',
         priority=NotificationPriority.NORMAL,
         fields={'Source': 'DevOps Agent', 'Type': 'Connection Test'},
     )
 
     try:
-        if channel.channel_type != 'slack':
-            return jsonify({'success': False, 'error': f"Channel type '{channel.channel_type}' not supported for test"}), 400
+        if channel.channel_type not in NOTIFICATION_CHANNEL_TYPES:
+            return jsonify({'success': False, 'error': 'This channel type cannot be tested'}), 400
 
         # Call Slack directly so we can surface the response status in the UI.
         # webhook_url is user-configured (UserNotificationChannel) — an arbitrary
@@ -2567,10 +2582,13 @@ def test_notification_channel(channel_id):
         # validator (also blocks RFC1918) that also gates SlackClient/TeamsClient
         # in services/notification_service.py and api_gateway.py's webhooks-out.
         from src.utils.network_safety import safe_request, assert_safe_external_webhook_url
-        payload = {
-            'text': notification.title,
-            'blocks': notification.to_slack_blocks(),
-        }
+        if channel.channel_type == 'teams':
+            payload = notification.to_teams_card()
+        else:
+            payload = {
+                'text': notification.title,
+                'blocks': notification.to_slack_blocks(),
+            }
         resp = safe_request(
             'POST',
             channel.webhook_url,
@@ -2583,12 +2601,15 @@ def test_notification_channel(channel_id):
         # this endpoint is owner-only, but the body is still attacker-influenced
         # (the response of whatever host webhook_url points at), so don't let it
         # become an unbounded SSRF response oracle.
-        slack_body = resp.text.strip()[:500]
-        if resp.status_code == 200 and slack_body == 'ok':
+        body = resp.text.strip()[:500]
+        # Slack answers 200 "ok"; Teams webhooks and Workflows answer 200 or 202.
+        sent = (resp.status_code == 200 and body == 'ok') if channel.channel_type == 'slack' \
+            else resp.status_code in (200, 202)
+        if sent:
             return jsonify({'success': True, 'message': 'Test notification sent'})
         return jsonify({
             'success': False,
-            'error': f"Slack returned: HTTP {resp.status_code} — {slack_body}",
+            'error': f"{label} returned: HTTP {resp.status_code} — {body}",
         })
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)})
