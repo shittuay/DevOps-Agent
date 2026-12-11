@@ -4302,6 +4302,22 @@ equal the server's Python is only a guard if it is moved *after* the server, nev
 as the bump. The upgrade itself is blocked on disk space (1.4 GB free; it needs the 1.4 GB old venv
 plus 700 MB).
 
+## 2026-12-11 scheduled review: change requests could run twice and roll back repeatedly
+
+`routes/changes.py`:
+- **Double execution.** `execute_change` read the row, committed `rollback_data`, then ran the
+  change. A second POST (double click, or the browser retrying after Cloudflare's ~100s cut-off
+  on a slow RDS/EC2 resize) still saw `approved` and ran it again. Fix: `_locked_change_or_404()`
+  takes a row lock and the first commit happens after the change has run, so the second request
+  waits and then gets "must be approved before execution (current: executed)".
+- **Fabricated success.** The `already_gone` branch treated any error containing "not found" /
+  "notfound" as "resource already deleted" and marked the change `executed`, purging it from the
+  sync list, for every action type. A stop, start or resize that failed with
+  `InvalidInstanceID.NotFound` was reported done. Now only for `_DELETE_ACTIONS`.
+- **Repeated rollback.** The original change stayed `executed` with its rollback data, so
+  Rollback could be pressed again and again (each resize rollback stops and restarts the
+  instance). The original now stores `change_details.rolled_back_by`; a second rollback is 400.
+Guard: `tests/test_change_execute_once.py`.
 ## 2026-12-11: Claude models 4.6 -> 5.5, anthropic SDK 0.72.0 -> 2.20.0
 
 Professional now runs `claude-sonnet-5-5`, Business `claude-opus-5-5` (were 4.6). The SDK jump
