@@ -2338,6 +2338,18 @@ download, never stored. GCP needs nothing: Secret Manager's `access` is not a re
 `gcp_api_read` already refuses it. Add an operation to `_AWS_SECRET_READS` when a new credential-returning
 read turns up. Guard: `tests/test_api_read_secret_gate.py`.
 
+2026-12-11 scheduled review: **change requests run once and roll back once** (`routes/changes.py`).
+`execute_change` committed the captured rollback data before running the change, so a double click
+or a retry after a slow call (an RDS resize waits on AWS) ran it twice; it now loads the row with
+`_locked_change_or_404()` (SELECT ... FOR UPDATE, no-op on SQLite) and does not commit until the
+change has run. Any error containing "not found" marked the change `executed` and purged the
+resource from sync, even for a stop or resize that did nothing; that now applies only to
+`_DELETE_ACTIONS`. A change could be rolled back any number of times (each resize rollback stopped
+the instance again); the original now records `change_details.rolled_back_by` and a second rollback
+is refused. Guard: `tests/test_change_execute_once.py`. Also checked the home-PC deploy scripts:
+no issues; note `ProxyFix(x_host=1, x_prefix=1)` trusts client-sent `X-Forwarded-Host`/`-Prefix`
+(neither nginx nor the tunnel sets them), which only affects the sender's own response today.
+
 2026-11-25 scheduled review: the 11-16, 11-18 and 11-19 fixes above were written in parallel
 and merged together on 11-22, which left **two refusal checks per tool** and turned main's CI
 red (the 11-18 AWS check ran first and returned no `error_code`, which the 11-16 tests require).
