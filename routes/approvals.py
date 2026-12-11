@@ -3,6 +3,7 @@ from flask_login import current_user, login_required
 
 from models import ApprovalRequest, InfrastructureChange, OrganizationMember, User, db
 from functools import wraps
+from extensions import limiter
 
 from services.rbac import user_is_admin, user_is_approver, user_active_org_ids, user_admin_org_ids
 
@@ -109,6 +110,7 @@ def _own_confirmable_count(user) -> int:
 
 
 @approvals_bp.route('/api/approvals/count')
+@limiter.exempt  # polled by every page and the chat card; the 500/day per-IP default locked it out
 @login_required
 def get_count():
     """Everything waiting on this user: requests they review, plus their own ones only
@@ -124,6 +126,7 @@ def get_count():
 
 
 @approvals_bp.route('/api/approvals/<int:approval_id>/status')
+@limiter.exempt  # polled by every page and the chat card; the 500/day per-IP default locked it out
 @login_required
 def get_status(approval_id):
     from services import approval_service

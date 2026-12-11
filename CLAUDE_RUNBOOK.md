@@ -4330,3 +4330,32 @@ What had to change, and why:
 Pre-existing, unrelated failures on Windows: `test_initialize_agent_populates_config` (needs
 `ANTHROPIC_API_KEY`), `test_shell_scripts_parse` and `test_shared_setup_script_is_valid_shell`
 (`bash -n`). They fail the same way on `main` with the old SDK.
+
+## 2026-12-11: Approved EC2 terminate ran, but the approval never finished (owner had to confirm twice)
+
+The owner asked chat to terminate `i-09af962714b13f9bc` and confirmed. The instance **was**
+terminated (`mutation-pair ... reads=['gone','gone']`), but approval 29 never reached `executed`,
+so chat never got the result and asked again. A second confirm (approval 30) did the same.
+
+Cause, from `logs/agent.log`:
+1. `_audit_infrastructure_change` deleted the instance's `InfrastructureResource` row while a
+   `CostOptimization` row still referenced it: `ForeignKeyViolation
+   cost_optimizations_resource_id_fkey`. `SecurityFinding` and `Alert` have the same foreign key.
+2. Its `except` logged a warning **without rolling back**, so the shared session stayed in a failed
+   Postgres transaction.
+3. `approval_service._finish_run`'s next `commit()` raised `InFailedSqlTransaction`, and the
+   worker logged "Background run failed for approval 29". The row stayed `approved`.
+
+Fix: `DevOpsAgent._purge_synced_resource()` drops the resource's cost recommendations and clears
+`resource_id` on its findings and alerts before deleting the row, and the audit's `except` now
+calls `db.session.rollback()`. **Any helper that swallows a DB exception must roll back**, or it
+breaks the next commit made by whichever caller shares the session.
+
+Also fixed: `/api/approvals/count` (every page, every 30s) and `/api/approvals/<id>/status` (the
+chat card, every 4s) fell under the limiter's default `100 per hour` / `500 per day` per IP and
+went 429 for hours, so the badge and the card stopped updating. Both are `@limiter.exempt`.
+
+Guard: `tests/test_terminate_audit_fk.py`. SQLite doesn't enforce the foreign key, so the rollback
+test checks that the half-built audit row doesn't ride along on the caller's next commit.
+Approvals 29 and 30 were left at `approved` in the production database; they're harmless, but
+can be set to `executed` by hand.
