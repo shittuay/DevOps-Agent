@@ -1143,11 +1143,7 @@ class DevOpsAgent:
             # Also purge from the sync list (delete only — a create doesn't
             # remove anything from the user's synced inventory).
             if resource_id and is_destructive:
-                InfrastructureResource.query.filter_by(
-                    user_id=user_id,
-                    resource_type=resource_type,
-                    resource_id=resource_id,
-                ).delete()
+                self._purge_synced_resource(user_id, resource_type, resource_id)
 
             db.session.commit()
             self.logger.info(f"Audit log created for chat {action_type}: {tool_name} / {resource_id}")
@@ -1163,7 +1159,38 @@ class DevOpsAgent:
                 except Exception as e:
                     self.logger.warning(f"Webhook dispatch skipped for {tool_name}: {e}")
         except Exception as e:
+            # Roll back, or the failed transaction poisons the shared session and
+            # the caller's next commit fails too (the approval path then never
+            # records its result; 2026-12-11).
+            try:
+                from models import db
+                db.session.rollback()
+            except Exception:
+                pass
             self.logger.warning(f"Failed to create audit log for {tool_name}: {e}")
+
+    @staticmethod
+    def _purge_synced_resource(user_id, resource_type, resource_id) -> None:
+        """Remove a deleted resource from the synced inventory.
+
+        Cost recommendations, security findings and alerts reference the row by
+        foreign key, so deleting it alone raised ForeignKeyViolation. Pending
+        recommendations for a resource that no longer exists are dropped; findings
+        and alerts are kept as history with the link cleared.
+        """
+        from models import db, InfrastructureResource, CostOptimization, SecurityFinding, Alert
+
+        ids = [r.id for r in InfrastructureResource.query.filter_by(
+            user_id=user_id, resource_type=resource_type, resource_id=resource_id)]
+        if not ids:
+            return
+        CostOptimization.query.filter(
+            CostOptimization.resource_id.in_(ids)).delete(synchronize_session=False)
+        for model in (SecurityFinding, Alert):
+            model.query.filter(model.resource_id.in_(ids)).update(
+                {'resource_id': None}, synchronize_session=False)
+        InfrastructureResource.query.filter(
+            InfrastructureResource.id.in_(ids)).delete(synchronize_session=False)
 
     def _record_state_override_handler(self, resource_id: str, corrected_state: str,
                                        evidence: str = '') -> Dict[str, Any]:

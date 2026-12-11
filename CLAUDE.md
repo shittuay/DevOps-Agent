@@ -1273,6 +1273,12 @@ See [docs/execution-integrity.md](docs/execution-integrity.md) for the full
   `update` row) — see CLAUDE_RUNBOOK.md. A future action-aware tool
   (`manage_vm`, `manage_compute_instance`) needs the same explicit branch;
   it will not be picked up by the prefix check.
+  **Removing the deleted resource from the synced inventory goes through
+  `_purge_synced_resource()`**, which first drops its `CostOptimization` rows and clears
+  `resource_id` on `SecurityFinding`/`Alert` (all three have a foreign key to
+  `infrastructure_resources`). A bare delete raised `ForeignKeyViolation`; the audit's `except`
+  didn't roll back, so the approval worker's next commit failed and an approved terminate never
+  reached `executed` (2026-12-11). The `except` now rolls back.
 
 Deferred (decisions recorded in the doc): Terraform generation, a `retry_queue`
 subsystem, SG-rule / tag update verification, `check-errors.yml` wiring for
