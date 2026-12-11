@@ -54,7 +54,7 @@ def kimi_create_with_fallback(client, params: dict):
 @dataclass
 class ModelConfig:
     provider: str       # 'anthropic', 'kimi', or 'groq'
-    model: str          # e.g. 'kimi-k3.1-pro', 'claude-sonnet-4-6'
+    model: str          # e.g. 'kimi-k3.1-pro', 'claude-sonnet-5-5'
     display_name: str   # Human-readable name for UI
     supports_tools: bool
     max_tokens: int = 4096
@@ -79,8 +79,8 @@ KIMI_MODEL_CONFIG = ModelConfig(
 CLAUDE_OVERRIDE_CONFIGS = {
     'free': ModelConfig(
         provider='anthropic',
-        model='claude-sonnet-4-6',
-        display_name='Claude Sonnet 4.6 (Trial)',
+        model='claude-sonnet-5-5',
+        display_name='Claude Sonnet 5.5 (Trial)',
         supports_tools=True,
         max_tokens=4096,
         max_tools=100,
@@ -97,8 +97,8 @@ CLAUDE_OVERRIDE_CONFIGS = {
     ),
     'professional': ModelConfig(
         provider='anthropic',
-        model='claude-sonnet-4-6',
-        display_name='Claude Sonnet 4.6',
+        model='claude-sonnet-5-5',
+        display_name='Claude Sonnet 5.5',
         supports_tools=True,
         max_tokens=8192,
         max_tools=60,
@@ -106,8 +106,8 @@ CLAUDE_OVERRIDE_CONFIGS = {
     ),
     'business': ModelConfig(
         provider='anthropic',
-        model='claude-opus-4-6',
-        display_name='Claude Opus 4.6',
+        model='claude-opus-5-5',
+        display_name='Claude Opus 5.5',
         supports_tools=True,
         max_tokens=8192,
         max_tools=1000,
@@ -140,8 +140,8 @@ DEFAULT_TIER_MODELS = {
     ),
     'professional': ModelConfig(
         provider='anthropic',
-        model='claude-sonnet-4-6',
-        display_name='Claude Sonnet 4.6',
+        model='claude-sonnet-5-5',
+        display_name='Claude Sonnet 5.5',
         supports_tools=True,
         max_tokens=8192,
         max_tools=60,
@@ -149,8 +149,8 @@ DEFAULT_TIER_MODELS = {
     ),
     'business': ModelConfig(
         provider='anthropic',
-        model='claude-opus-4-6',
-        display_name='Claude Opus 4.6',
+        model='claude-opus-5-5',
+        display_name='Claude Opus 5.5',
         supports_tools=True,
         max_tokens=8192,
         max_tools=1000,

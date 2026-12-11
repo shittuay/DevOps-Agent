@@ -1445,10 +1445,36 @@ allowance from `TIER_DEFINITIONS`. Guard: `tests/test_free_credits_monthly.py`.
 |------|----------|-------|-------|------------|
 | free | Kimi | `kimi-k3.1-pro` | Yes | 4096 |
 | starter ($29/mo) | Kimi | `kimi-k3.1-pro` | Yes | 4096 |
-| professional ($99/mo) | Anthropic | `claude-sonnet-4-6` | Yes | 8192 |
-| business ($299/mo) | Anthropic | `claude-opus-4-6` | Yes | 8192 |
+| professional ($99/mo) | Anthropic | `claude-sonnet-5-5` | Yes | 32000 (thinking floor) |
+| business ($299/mo) | Anthropic | `claude-opus-5-5` | Yes | 32000 (thinking floor) |
 
 Users can override tier default via chat toolbar toggle (`/api/model/switch`).
+
+### Claude request shape (anthropic SDK 2.x, 2026-12-11)
+
+`anthropic==2.20.0` sends API version `2026-10-21`, which **rejects `temperature`/`top_p`/`top_k`
+on every model**. Never add one to a Claude request (`claude.temperature` in config is read only by
+the Kimi `moonshot-v1` path). Every agent-loop request goes through `src/agent/claude_request.py`:
+- `build_request()` gives `claude-opus-5-5`/`claude-sonnet-5-5` (`THINKING_MODELS`) adaptive
+  thinking, `output_config.effort` (`claude.effort`, default `medium`), `max_tokens` at least
+  `claude.thinking_max_tokens` (32000, since thinking counts toward it), `fallbacks: 'default'`
+  and the betas below; `open_stream()` sends those on `client.beta.messages.stream`. Older models
+  (the Haiku 4.5 Starter override) get the plain request: they reject `effort` and adaptive thinking.
+- **`prefix_mismatch_behavior: 'drop_block'` is load-bearing.** The 5.5 models bind thinking
+  blocks to the exact prior conversation, and this loop edits its own history (tool-result
+  compaction, `_trim_history`, `search_tools` widening the tool list mid-turn). Without it a
+  replayed block may 400.
+- **Refusals:** a declined request (`stop_reason == 'refusal'`) is retried on Anthropic's
+  recommended model in the same call; if that declines too the user gets `REFUSAL_MESSAGE`, and
+  nothing from it is stored or run. After a mid-output fallback, `echoable_content()` drops the
+  declined model's thinking/tool_use before the `fallback` block, both from history and from the
+  tool calls that run.
+- Forced `tool_choice` (`any`/`tool`) is a 400 on the 5.5 models. The guardrail pre-screen relies
+  on it, which is why it stays on Haiku 4.5.
+- Text the model writes between tool calls now arrives as (empty, `display: "omitted"`) thinking
+  blocks, so the streaming UI shows less narration between tools than on 4.6. `display: "updates"`
+  (beta `thinking-display-updates-2026-08-18`) would bring it back; not done yet.
+Guard: `tests/test_claude_5_5_requests.py` (includes a wire-level check through the real SDK).
 
 ### Key Implementation Points
 
