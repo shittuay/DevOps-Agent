@@ -4301,3 +4301,32 @@ restarted. Fix: pins back to 12.3.0 / 2.8.0 and the check back to 3.10. Lesson: 
 equal the server's Python is only a guard if it is moved *after* the server, never in the same PR
 as the bump. The upgrade itself is blocked on disk space (1.4 GB free; it needs the 1.4 GB old venv
 plus 700 MB).
+
+## 2026-12-11: Claude models 4.6 -> 5.5, anthropic SDK 0.72.0 -> 2.20.0
+
+Professional now runs `claude-sonnet-5-5`, Business `claude-opus-5-5` (were 4.6). The SDK jump
+crosses two majors: 1.x moved the HTTP layer to `httpx2` and dropped the sampling arguments; 2.x
+switches the API version to `2026-10-21` (sampling parameters are a 400 on every model) and sends
+the key as `Authorization: Bearer` instead of `X-Api-Key`. Nothing in this app sits between it and
+`api.anthropic.com`, so the header change needs no work; a proxy that reads `X-Api-Key` would.
+
+What had to change, and why:
+- `core.py` sent `temperature: 0.7` on every Claude request. Both 5.5 models and the new API
+  version reject it, so it is gone; request building moved into `src/agent/claude_request.py`.
+- The 5.5 models always think, and thinking counts toward `max_tokens`, so the 4096 limit would
+  have truncated replies. Thinking models now get at least 32000 (both call sites stream).
+- `services/model_failover.py`'s Claude provider read `response.content[0].text`, which is a
+  thinking block on these models (and missing on a refusal); it now joins the text blocks. Its
+  default `claude-sonnet-4-20250514` was retired 2026-06-15, as was the `config_manager` default;
+  both are now `claude-sonnet-5-5`. `config/config.yaml`'s `claude-opus-4-5-20251101` (retires
+  2027-01-22) is now `claude-opus-5-5`.
+- Kept on Haiku 4.5 by owner decision: the guardrail pre-screen (needs forced `tool_choice`, a
+  400 on the 5.5 models), learning summaries, the provider health check and the Starter override.
+  The Starter override loses its `temperature: 0.7` (default 1.0 now), because the new API version
+  rejects it on every model.
+- `services/status_service.py`'s raw `/v1/models` probe still sends `anthropic-version:
+  2023-06-01`; the Models endpoint is unchanged on `2026-10-21`, so it was left alone.
+
+Pre-existing, unrelated failures on Windows: `test_initialize_agent_populates_config` (needs
+`ANTHROPIC_API_KEY`), `test_shell_scripts_parse` and `test_shared_setup_script_is_valid_shell`
+(`bash -n`). They fail the same way on `main` with the old SDK.

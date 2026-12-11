@@ -18,6 +18,7 @@ from .prompt_cache import (
     build_volatile_tail,
     apply_message_breakpoint,
 )
+from . import claude_request
 from src.utils.timeutils import utcnow
 
 
@@ -2133,13 +2134,7 @@ class DevOpsAgent:
             for iteration in range(max_iterations):
                 try:
                     effective_tools = getattr(self, '_tools_override', None) or self.tool_definitions
-                    api_params = {
-                        'model': model_override or self.config.claude_model,
-                        'max_tokens': self.config.claude_max_tokens,
-                        'temperature': self.config.claude_temperature,
-                        'tools': effective_tools if effective_tools else None,
-                        'messages': self.conversation.get_messages_for_api(),
-                    }
+                    api_params = self._claude_request_params(model_override, effective_tools)
                     if self.config.get('prompt_cache.enabled', True):
                         core, tail = self._build_system_prompt_parts(
                             user_preferences_context, trial_context=trial_context
@@ -2156,7 +2151,7 @@ class DevOpsAgent:
                     collected_content = []
                     current_text = ""
 
-                    with self.client.messages.stream(**api_params) as stream:
+                    with claude_request.open_stream(self.client, api_params) as stream:
                         for event in stream:
                             if hasattr(event, 'type'):
                                 if event.type == 'content_block_start':
@@ -2172,7 +2167,13 @@ class DevOpsAgent:
 
                     self._log_claude_usage(response, streaming=True)
 
-                    self.conversation.add_assistant_message(response.content)
+                    if response.stop_reason == 'refusal':
+                        self.logger.warning("Claude declined the request: %s", getattr(response, 'stop_details', None))
+                        yield "\n\n" + claude_request.REFUSAL_MESSAGE
+                        return
+
+                    content = claude_request.echoable_content(response.content)
+                    self.conversation.add_assistant_message(content)
 
                     if response.stop_reason == 'end_turn':
                         # The reply has already streamed, so a claim can't be replaced
@@ -2191,7 +2192,7 @@ class DevOpsAgent:
                     elif response.stop_reason == 'tool_use':
                         yield "\n\n_[Executing tool...]_\n\n"
                         self._pending_approval = None
-                        self._handle_tool_uses(response.content)
+                        self._handle_tool_uses(content)
                         if self._pending_approval:
                             approval = self._pending_approval
                             self._pending_approval = None
@@ -2332,6 +2333,19 @@ class DevOpsAgent:
         core, tail = self._build_system_prompt_parts(user_preferences_context, trial_context)
         return f"{core}\n\n{tail}"
 
+    def _claude_request_params(self, model_override: Optional[str], tools) -> Dict[str, Any]:
+        """One Claude request's arguments, minus the system prompt (see claude_request)."""
+        return claude_request.build_request(
+            model=model_override or self.config.claude_model,
+            max_tokens=self.config.claude_max_tokens,
+            tools=tools,
+            messages=self.conversation.get_messages_for_api(),
+            effort=self.config.get('claude.effort', claude_request.DEFAULT_EFFORT),
+            thinking_max_tokens=self.config.get(
+                'claude.thinking_max_tokens', claude_request.DEFAULT_THINKING_MAX_TOKENS
+            ),
+        )
+
     def _log_claude_usage(self, response, streaming: bool = False) -> None:
         """Log Anthropic token usage (incl. prompt-cache hits) from a response."""
         usage = getattr(response, 'usage', None)
@@ -2388,13 +2402,7 @@ class DevOpsAgent:
 
             try:
                 effective_tools = getattr(self, '_tools_override', None) or self.tool_definitions
-                api_params = {
-                    'model': model_override or self.config.claude_model,
-                    'max_tokens': self.config.claude_max_tokens,
-                    'temperature': self.config.claude_temperature,
-                    'tools': effective_tools if effective_tools else None,
-                    'messages': self.conversation.get_messages_for_api(),
-                }
+                api_params = self._claude_request_params(model_override, effective_tools)
 
                 if self.config.get('prompt_cache.enabled', True):
                     core, tail = self._build_system_prompt_parts(
@@ -2410,15 +2418,19 @@ class DevOpsAgent:
                         api_params['system'] = system_prompt
 
                 # Use streaming to prevent network timeouts on long requests
-                with self.client.messages.stream(**api_params) as stream:
+                with claude_request.open_stream(self.client, api_params) as stream:
                     # The stream context manager handles all the event processing
                     # and assembles the final message for us
                     response = stream.get_final_message()
 
                 self._log_claude_usage(response)
 
-                # Add assistant's response to conversation
-                self.conversation.add_assistant_message(response.content)
+                if response.stop_reason == 'refusal':
+                    self.logger.warning("Claude declined the request: %s", getattr(response, 'stop_details', None))
+                    return claude_request.REFUSAL_MESSAGE
+
+                content = claude_request.echoable_content(response.content)
+                self.conversation.add_assistant_message(content)
 
                 # Check stop reason
                 if response.stop_reason == 'end_turn':
@@ -2441,7 +2453,7 @@ class DevOpsAgent:
 
                 elif response.stop_reason == 'tool_use':
                     # Claude wants to use tools
-                    self._handle_tool_uses(response.content)
+                    self._handle_tool_uses(content)
                     # Continue loop to get final response
 
                 elif response.stop_reason == 'max_tokens':
