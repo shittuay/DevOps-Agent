@@ -216,7 +216,8 @@ Set `SERVER` and `DB` as at the start of step 6 if this is a new terminal.
    ```
 
    and on GitHub: repo → Settings → Secrets and variables → Actions → **Variables** →
-   New variable `DEPLOY_TARGET` = `home`. That turns off the EC2 deploy job.
+   New variable `DEPLOY_TARGET` = `home`. That turned off the EC2 deploy job (the job was
+   deleted on 2026-12-11, so this step is no longer needed).
 5. **Keep WSL running after restarts.** Copy `keep-wsl-running.ps1` somewhere in Windows,
    then in PowerShell as Administrator:
 
@@ -277,9 +278,11 @@ first (same commands as step 7, other direction), or that data is lost.
 - **Keep the AWS account.** Customers' roles trust `188046727805`; closing or moving it
   breaks every role-based connection. Also keep Secrets Manager `devops-agent/production`,
   the backup bucket and the `devops-agent-home` IAM user.
-- Things that only applied to EC2 and become unused: `server-python.yml`, `deploy.yml`,
-  `check-errors.yml`, `mcp-diagnose.yml`, `run-migration.yml` (they reach the server over
-  SSM), and the EC2 notes in CLAUDE.md.
+- Things that only applied to EC2: `server-python.yml`, `deploy.yml`, `check-errors.yml`,
+  `mcp-diagnose.yml`, `run-migration.yml` and `ci.yml`'s `deploy` job. Done 2026-12-11: the
+  instance was terminated and all of these were deleted. Still optional: delete the
+  `EC2_INSTANCE_ID` / `EC2_SSH_KEY` secrets and `AWS_DEPLOY_ROLE_ARN` / `AWS_REGION` / `DEPLOY_TARGET`
+  variables in GitHub, and the `github-actions-deploy` role in AWS.
 
 ## Day to day
 

@@ -61,10 +61,17 @@ def test_trial_mode_turns_the_scheduler_off():
     assert 'disable --now devops-agent' in guide, 'cutover must stop the EC2 copy for good'
 
 
-def test_ec2_deploy_job_switches_off_for_home():
-    ci = (ROOT / '.github' / 'workflows' / 'ci.yml').read_text()
-    deploy = ci[ci.index('  deploy:'):]
-    assert "vars.DEPLOY_TARGET != 'home'" in deploy.split('steps:')[0]
+def test_ci_no_longer_deploys_to_ec2():
+    """The EC2 instance was terminated on 2026-12-11; the home PC pulls its own deploys."""
+    wf = ROOT / '.github' / 'workflows'
+    ci = (wf / 'ci.yml').read_text()
+    assert '  deploy:' not in ci
+    assert 'ssm send-command' not in ci and 'EC2_INSTANCE_ID' not in ci
+    for gone in ('deploy.yml', 'check-errors.yml', 'mcp-diagnose.yml',
+                 'run-migration.yml', 'server-python.yml'):
+        assert not (wf / gone).exists(), f'{gone} only worked against the EC2 instance'
+    for f in wf.glob('*.yml'):
+        assert 'send-command' not in f.read_text(), f'{f.name} still targets EC2 over SSM'
 
 
 def test_home_aws_user_policy_is_narrow():

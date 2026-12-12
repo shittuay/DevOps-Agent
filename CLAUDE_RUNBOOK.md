@@ -4375,3 +4375,16 @@ Guard: `tests/test_terminate_audit_fk.py`. SQLite doesn't enforce the foreign ke
 test checks that the half-built audit row doesn't ride along on the caller's next commit.
 Approvals 29 and 30 were left at `approved` in the production database; they're harmless, but
 can be set to `executed` by hand.
+
+## 2026-12-11: EC2 workflows removed after the instance was terminated
+
+The site has run on the home PC since 2026-12-08 and the EC2 instance was terminated on
+2026-12-11. Five workflows and one CI job still targeted it over SSM and could only fail:
+`ci.yml`'s `deploy` job (already skipped by `DEPLOY_TARGET=home`), `deploy.yml`,
+`check-errors.yml`, `mcp-diagnose.yml`, `run-migration.yml` and `server-python.yml`. All were
+deleted. `server-python-check` stays: the home PC's venv is also Python 3.10.12, and
+`status-check` ("All Checks Passed", which the home updater waits for) is unchanged.
+`tests/test_home_deploy.py::test_ci_no_longer_deploys_to_ec2` fails if any comes back.
+Optional cleanup outside the repo: the `EC2_INSTANCE_ID`/`EC2_SSH_KEY` secrets, the
+`AWS_DEPLOY_ROLE_ARN`/`AWS_REGION`/`DEPLOY_TARGET` variables, and the AWS role
+`github-actions-deploy`.
