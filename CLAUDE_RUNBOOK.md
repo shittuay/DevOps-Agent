@@ -4388,3 +4388,15 @@ deleted. `server-python-check` stays: the home PC's venv is also Python 3.10.12,
 Optional cleanup outside the repo: the `EC2_INSTANCE_ID`/`EC2_SSH_KEY` secrets, the
 `AWS_DEPLOY_ROLE_ARN`/`AWS_REGION`/`DEPLOY_TARGET` variables, and the AWS role
 `github-actions-deploy`.
+
+## 2026-12-12: Deleting an S3 object purged the bucket (scheduled review)
+
+`_audit_infrastructure_change` picks the resource id from the tool input (`bucket_name`,
+`cluster_name`, ...) and the type from the tool name, so `delete_s3_object` became "delete s3
+logs-1": the bucket was removed from `InfrastructureResource` (with its `CostOptimization` rows)
+and webhook subscribers got `resource.deleted` for it. Same for the S3 policy/tags/website/lifecycle/
+replication deletes and the EKS node group/Fargate profile/access entry/add-on deletes (type `eks`,
+id = cluster name). Pre-existing, but the 12-11 FK fix made the purge actually go through. Fix:
+`DevOpsAgent._PARTIAL_DELETE_TOOLS`; those still get an audit row with
+`change_details.parent_resource_id`, and skip the purge and the webhook. Guard:
+`tests/test_review_2026_12_12.py` (also pins every name in the set to a real tool).
