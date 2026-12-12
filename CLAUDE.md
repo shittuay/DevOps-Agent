@@ -2288,6 +2288,18 @@ A full read-only review found five issues the owner asked to fix first (CLAUDE_R
   `admin` everything. MCP API keys need `execute`. `?api_key=` is refused. Guard:
   `tests/test_api_key_scopes.py`.
 
+2026-12-03 scheduled review: **client IPs come from `src/utils/client_ip.client_ip()`, never `request.remote_addr`.**
+Behind Cloudflare -> nginx -> ProxyFix(x_for=1), `remote_addr` is a Cloudflare edge address, so every
+IP-keyed rate limit (login 10/min, signup, forgot-password, contact, the 100/hour default) was shared by
+everyone routed through the same edge, API-key IP allow-lists compared the customer's address with
+Cloudflare's (never matched), and login/security logs recorded edges. `client_ip()` returns
+`CF-Connecting-IP` only when the request came from Cloudflare's published ranges (`CLOUDFLARE_RANGES`,
+extendable with `TRUSTED_PROXY_CIDRS`), else `remote_addr`; a direct caller can't pick its own address.
+The limiter uses it (`extensions.py`). Also: unauthenticated `/api/v1/health/detailed` no longer echoes
+the database driver error (host/user/port) and `/api/v1/status` no longer publishes total users and
+conversations. Guard: `tests/test_review_2026_12_03.py`. Duplicate fixes are piling up as open PRs (the
+"last org owner" fix is in #340, #346, #347 and #349); merge one and close the rest.
+
 2026-11-13 scheduled review: `/api/learning/session-summary` sends the chat transcript to Anthropic but was missing from `ai_consent.AI_ENDPOINTS`, so the iPhone app could reach it before the user agreed; added (server list and `ai_consent.js`, which a test now keeps in step). It also echoed `str(e)`. The Groq fallback `ModelConfig` was copied four times; use `chat_service.groq_fallback_model_config()`. The app's notification-link check now refuses backslashes.
 
 2026-10-25 and 2026-10-29 scheduled reviews: `_is_safe_redirect` rejects scheme-without-host (`http:/evil.com`), backslashes and control characters; `terraform_apply` refuses a dash-leading `plan_file`; `/api/run-migration` is admin-only. Guards: `tests/test_safe_redirect.py`, `tests/test_review_2026_10_25.py`.

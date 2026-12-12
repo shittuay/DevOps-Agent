@@ -4,10 +4,14 @@ Health Check API Endpoints
 Provides system health and status information.
 """
 
+import logging
+
 from flask import jsonify
 from datetime import datetime
 from api.v1 import api_v1_bp
 from src.utils.timeutils import utcnow
+
+logger = logging.getLogger(__name__)
 
 
 @api_v1_bp.route('/health', methods=['GET'])
@@ -46,8 +50,10 @@ def detailed_health_check():
     try:
         db.session.execute(db.text('SELECT 1'))
         health['components']['database'] = {'status': 'healthy'}
-    except Exception as e:
-        health['components']['database'] = {'status': 'unhealthy', 'error': str(e)}
+    except Exception:
+        # Public endpoint: a driver error names the database host, user and port.
+        logger.exception('Detailed health check: database unreachable')
+        health['components']['database'] = {'status': 'unhealthy'}
         health['status'] = 'unhealthy'
 
     # Check cache
@@ -57,8 +63,9 @@ def detailed_health_check():
             'status': 'healthy' if cache_stats['enabled'] else 'degraded',
             'backend': cache_stats['backend']
         }
-    except Exception as e:
-        health['components']['cache'] = {'status': 'unhealthy', 'error': str(e)}
+    except Exception:
+        logger.exception('Detailed health check: cache stats failed')
+        health['components']['cache'] = {'status': 'unhealthy'}
 
     return jsonify(health), 200 if health['status'] == 'healthy' else 503
 
@@ -66,17 +73,10 @@ def detailed_health_check():
 @api_v1_bp.route('/status', methods=['GET'])
 def service_status():
     """
-    Service status and metrics.
-
-    No authentication required.
+    Service status. No authentication required, so it carries no business numbers
+    (it used to publish the total user and conversation counts).
     """
-    from models import User, Conversation
-
     return jsonify({
         'status': 'operational',
         'timestamp': utcnow().isoformat(),
-        'metrics': {
-            'total_users': User.query.count(),
-            'total_conversations': Conversation.query.count()
-        }
     })

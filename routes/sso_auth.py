@@ -7,6 +7,7 @@ Public, session-based login flow that sits alongside password login:
   GET      /auth/sso/callback       -> IdP redirect target; completes login + JIT provisioning
 """
 
+from src.utils.client_ip import client_ip
 import logging
 import os
 
@@ -161,7 +162,7 @@ def callback():
         session.pop(key, None)
 
     login_user(user, remember=True)
-    user.update_last_login(ip_address=request.remote_addr)
+    user.update_last_login(ip_address=client_ip())
     session.permanent = True
     logger.info("SSO login: %s via %s (org=%s, new=%s)",
                 user.email, identity.provider, org.id, created)
@@ -241,7 +242,7 @@ def saml_acs():
 
     session.pop('saml_request_id', None)
     login_user(user, remember=True)
-    user.update_last_login(ip_address=request.remote_addr)
+    user.update_last_login(ip_address=client_ip())
     session.permanent = True
     logger.info("SAML login: %s (org=%s, new=%s)", user.email, org.id, created)
 

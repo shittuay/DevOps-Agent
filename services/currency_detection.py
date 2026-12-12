@@ -111,8 +111,6 @@ def _detect_from_language(request) -> Optional[str]:
 
 
 def _get_client_ip(request) -> Optional[str]:
-    """Get client IP, respecting X-Forwarded-For for proxied requests."""
-    forwarded = request.headers.get('X-Forwarded-For')
-    if forwarded:
-        return forwarded.split(',')[0].strip()
-    return request.remote_addr
+    """The visitor's address (the first X-Forwarded-For entry is whatever the client sent)."""
+    from src.utils.client_ip import client_ip
+    return client_ip(request)

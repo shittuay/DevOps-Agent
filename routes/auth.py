@@ -2,6 +2,7 @@
 Authentication and MFA routes.
 Extracted from app.py to reduce its size. All routes keep the same URL paths.
 """
+from src.utils.client_ip import client_ip
 import hashlib
 import re
 import secrets
@@ -207,7 +208,7 @@ def login():
 
         email_or_username = request.form.get('email', '').strip()
         password = request.form.get('password', '')
-        ip_address = request.remote_addr
+        ip_address = client_ip()
 
         security_logger.info(f"Login attempt from IP: {ip_address} for user: {email_or_username}")
 
@@ -289,7 +290,7 @@ def signup():
         username = request.form.get('username', '').strip()
         password = request.form.get('password', '')
         full_name = request.form.get('full_name', '').strip()
-        ip_address = request.remote_addr
+        ip_address = client_ip()
 
         security_logger.info(f"Signup attempt from IP: {ip_address} for email: {email}")
 
@@ -464,7 +465,7 @@ def forgot_password():
             return render_template('forgot_password.html', error=csrf_error), 400
 
         email = request.form.get('email', '').strip().lower()
-        ip_address = request.remote_addr
+        ip_address = client_ip()
 
         if not email:
             return render_template('forgot_password.html', error='Please enter your email address.')
@@ -728,7 +729,7 @@ def verify_2fa():
     if lockout:
         return _render_verify(user, mfa_method, lockout)
 
-    ip_address = request.remote_addr
+    ip_address = client_ip()
     if _check_mfa_code(user, mfa_method, code):
         return _complete_mfa_login(user, mfa_method, ip_address)
     return _record_failed_mfa(user, mfa_method, ip_address)

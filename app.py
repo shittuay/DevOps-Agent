@@ -1,6 +1,7 @@
 """
 Flask Web Interface for DevOps Agent with API Key Configuration and Authentication
 """
+from src.utils.client_ip import client_ip
 import hmac
 from html import escape as html_escape
 import os
@@ -629,7 +630,7 @@ def handle_csrf_error(e):
     from routes.auth import _is_safe_redirect
 
     security_logger.warning(
-        f"CSRF rejected: {request.method} {request.path} from {request.remote_addr} ({e.description})"
+        f"CSRF rejected: {request.method} {request.path} from {client_ip()} ({e.description})"
     )
     flash('Your session expired. Please refresh the page and try again.', 'error')
     referrer = request.referrer
@@ -2907,7 +2908,7 @@ def api_chat():
                     action='banner_shown',
                     resources_provided=resources,
                     user_country=country_code,
-                    user_ip=request.remote_addr,
+                    user_ip=client_ip(),
                     user_agent=request.headers.get('User-Agent', '')[:500],
                 )
                 db.session.add(crisis_incident)
@@ -3537,7 +3538,7 @@ def api_chat_stream():
                     action='banner_shown',
                     resources_provided=resources,
                     user_country=country_code,
-                    user_ip=request.remote_addr,
+                    user_ip=client_ip(),
                     user_agent=request.headers.get('User-Agent', '')[:500],
                 )
                 db.session.add(crisis_incident)
@@ -5491,7 +5492,7 @@ def init_database():
     body = request.get_json(silent=True) or {}
     provided_token = request.headers.get('X-Init-Secret') or body.get('secret')
     if not provided_token or not hmac.compare_digest(str(provided_token), init_secret):
-        security_logger.warning(f"Unauthorized database initialization attempt from {request.remote_addr}")
+        security_logger.warning(f"Unauthorized database initialization attempt from {client_ip()}")
         return jsonify({'error': 'Unauthorized'}), 403
 
     try:
