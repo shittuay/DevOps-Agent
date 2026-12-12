@@ -8,6 +8,16 @@ from flask import jsonify, request, g
 from api.v1 import api_v1_bp
 from services.api_key_service import require_api_key
 from src.utils.timeutils import utcnow
+import re
+
+_HEX_COLOR = re.compile(r'#[0-9a-fA-F]{6}')
+_LANGUAGE = re.compile(r'[A-Za-z]{2,3}(-[A-Za-z0-9]{2,4})?')
+# Text fields and their column limits (None = Text column, unbounded).
+_TEXT_FIELDS = {'full_name': 120, 'bio': 2000}
+
+
+def _field_error(field, message):
+    return jsonify({'error': 'Bad request', 'message': f'{field} {message}'}), 400
 
 
 @api_v1_bp.route('/users/me', methods=['GET'])
@@ -41,14 +51,37 @@ def update_user_profile():
     from models import db
 
     user = g.api_user
-    data = request.get_json() or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Bad request', 'message': 'Send a JSON object'}), 400
 
-    # Allowed fields to update
-    allowed_fields = ['full_name', 'bio', 'avatar_color', 'language']
+    # Same rules as the Settings > Profile form (app.py's profile route), plus
+    # the column sizes, so a bad value is a 400 here rather than a 500 or a
+    # value the website would never have saved.
+    updates = {}
+    for field, limit in _TEXT_FIELDS.items():
+        if field not in data:
+            continue
+        value = data[field]
+        if value is not None and not isinstance(value, str):
+            return _field_error(field, 'must be a string')
+        value = (value or '').strip() or None
+        if value and limit and len(value) > limit:
+            return _field_error(field, f'must be at most {limit} characters')
+        updates[field] = value
+    if 'avatar_color' in data:
+        color = data['avatar_color']
+        if not isinstance(color, str) or not _HEX_COLOR.fullmatch(color.strip()):
+            return _field_error('avatar_color', 'must be a hex colour like #cd7c48')
+        updates['avatar_color'] = color.strip()
+    if 'language' in data:
+        language = data['language']
+        if not isinstance(language, str) or not _LANGUAGE.fullmatch(language.strip()):
+            return _field_error('language', 'must be a language code like en or pt-BR')
+        updates['language'] = language.strip()
 
-    for field in allowed_fields:
-        if field in data:
-            setattr(user, field, data[field])
+    for field, value in updates.items():
+        setattr(user, field, value)
 
     db.session.commit()
 
