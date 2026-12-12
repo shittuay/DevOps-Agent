@@ -4301,3 +4301,90 @@ restarted. Fix: pins back to 12.3.0 / 2.8.0 and the check back to 3.10. Lesson: 
 equal the server's Python is only a guard if it is moved *after* the server, never in the same PR
 as the bump. The upgrade itself is blocked on disk space (1.4 GB free; it needs the 1.4 GB old venv
 plus 700 MB).
+
+## 2026-12-11 scheduled review: change requests could run twice and roll back repeatedly
+
+`routes/changes.py`:
+- **Double execution.** `execute_change` read the row, committed `rollback_data`, then ran the
+  change. A second POST (double click, or the browser retrying after Cloudflare's ~100s cut-off
+  on a slow RDS/EC2 resize) still saw `approved` and ran it again. Fix: `_locked_change_or_404()`
+  takes a row lock and the first commit happens after the change has run, so the second request
+  waits and then gets "must be approved before execution (current: executed)".
+- **Fabricated success.** The `already_gone` branch treated any error containing "not found" /
+  "notfound" as "resource already deleted" and marked the change `executed`, purging it from the
+  sync list, for every action type. A stop, start or resize that failed with
+  `InvalidInstanceID.NotFound` was reported done. Now only for `_DELETE_ACTIONS`.
+- **Repeated rollback.** The original change stayed `executed` with its rollback data, so
+  Rollback could be pressed again and again (each resize rollback stops and restarts the
+  instance). The original now stores `change_details.rolled_back_by`; a second rollback is 400.
+Guard: `tests/test_change_execute_once.py`.
+## 2026-12-11: Claude models 4.6 -> 5.5, anthropic SDK 0.72.0 -> 2.20.0
+
+Professional now runs `claude-sonnet-5-5`, Business `claude-opus-5-5` (were 4.6). The SDK jump
+crosses two majors: 1.x moved the HTTP layer to `httpx2` and dropped the sampling arguments; 2.x
+switches the API version to `2026-10-21` (sampling parameters are a 400 on every model) and sends
+the key as `Authorization: Bearer` instead of `X-Api-Key`. Nothing in this app sits between it and
+`api.anthropic.com`, so the header change needs no work; a proxy that reads `X-Api-Key` would.
+
+What had to change, and why:
+- `core.py` sent `temperature: 0.7` on every Claude request. Both 5.5 models and the new API
+  version reject it, so it is gone; request building moved into `src/agent/claude_request.py`.
+- The 5.5 models always think, and thinking counts toward `max_tokens`, so the 4096 limit would
+  have truncated replies. Thinking models now get at least 32000 (both call sites stream).
+- `services/model_failover.py`'s Claude provider read `response.content[0].text`, which is a
+  thinking block on these models (and missing on a refusal); it now joins the text blocks. Its
+  default `claude-sonnet-4-20250514` was retired 2026-06-15, as was the `config_manager` default;
+  both are now `claude-sonnet-5-5`. `config/config.yaml`'s `claude-opus-4-5-20251101` (retires
+  2027-01-22) is now `claude-opus-5-5`.
+- Kept on Haiku 4.5 by owner decision: the guardrail pre-screen (needs forced `tool_choice`, a
+  400 on the 5.5 models), learning summaries, the provider health check and the Starter override.
+  The Starter override loses its `temperature: 0.7` (default 1.0 now), because the new API version
+  rejects it on every model.
+- `services/status_service.py`'s raw `/v1/models` probe still sends `anthropic-version:
+  2023-06-01`; the Models endpoint is unchanged on `2026-10-21`, so it was left alone.
+
+Pre-existing, unrelated failures on Windows: `test_initialize_agent_populates_config` (needs
+`ANTHROPIC_API_KEY`), `test_shell_scripts_parse` and `test_shared_setup_script_is_valid_shell`
+(`bash -n`). They fail the same way on `main` with the old SDK.
+
+## 2026-12-11: Approved EC2 terminate ran, but the approval never finished (owner had to confirm twice)
+
+The owner asked chat to terminate `i-09af962714b13f9bc` and confirmed. The instance **was**
+terminated (`mutation-pair ... reads=['gone','gone']`), but approval 29 never reached `executed`,
+so chat never got the result and asked again. A second confirm (approval 30) did the same.
+
+Cause, from `logs/agent.log`:
+1. `_audit_infrastructure_change` deleted the instance's `InfrastructureResource` row while a
+   `CostOptimization` row still referenced it: `ForeignKeyViolation
+   cost_optimizations_resource_id_fkey`. `SecurityFinding` and `Alert` have the same foreign key.
+2. Its `except` logged a warning **without rolling back**, so the shared session stayed in a failed
+   Postgres transaction.
+3. `approval_service._finish_run`'s next `commit()` raised `InFailedSqlTransaction`, and the
+   worker logged "Background run failed for approval 29". The row stayed `approved`.
+
+Fix: `DevOpsAgent._purge_synced_resource()` drops the resource's cost recommendations and clears
+`resource_id` on its findings and alerts before deleting the row, and the audit's `except` now
+calls `db.session.rollback()`. **Any helper that swallows a DB exception must roll back**, or it
+breaks the next commit made by whichever caller shares the session.
+
+Also fixed: `/api/approvals/count` (every page, every 30s) and `/api/approvals/<id>/status` (the
+chat card, every 4s) fell under the limiter's default `100 per hour` / `500 per day` per IP and
+went 429 for hours, so the badge and the card stopped updating. Both are `@limiter.exempt`.
+
+Guard: `tests/test_terminate_audit_fk.py`. SQLite doesn't enforce the foreign key, so the rollback
+test checks that the half-built audit row doesn't ride along on the caller's next commit.
+Approvals 29 and 30 were left at `approved` in the production database; they're harmless, but
+can be set to `executed` by hand.
+
+## 2026-12-11: EC2 workflows removed after the instance was terminated
+
+The site has run on the home PC since 2026-12-08 and the EC2 instance was terminated on
+2026-12-11. Five workflows and one CI job still targeted it over SSM and could only fail:
+`ci.yml`'s `deploy` job (already skipped by `DEPLOY_TARGET=home`), `deploy.yml`,
+`check-errors.yml`, `mcp-diagnose.yml`, `run-migration.yml` and `server-python.yml`. All were
+deleted. `server-python-check` stays: the home PC's venv is also Python 3.10.12, and
+`status-check` ("All Checks Passed", which the home updater waits for) is unchanged.
+`tests/test_home_deploy.py::test_ci_no_longer_deploys_to_ec2` fails if any comes back.
+Optional cleanup outside the repo: the `EC2_INSTANCE_ID`/`EC2_SSH_KEY` secrets, the
+`AWS_DEPLOY_ROLE_ARN`/`AWS_REGION`/`DEPLOY_TARGET` variables, and the AWS role
+`github-actions-deploy`.

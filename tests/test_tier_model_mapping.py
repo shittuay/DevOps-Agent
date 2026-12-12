@@ -17,8 +17,8 @@ from services.model_router import CLAUDE_OVERRIDE_CONFIGS, DEFAULT_TIER_MODELS
 
 # The contract CLAUDE.md's "Model Tier Mapping" table advertises.
 EXPECTED_PAID_MODELS = {
-    'professional': 'claude-sonnet-4-6',
-    'business': 'claude-opus-4-6',
+    'professional': 'claude-sonnet-5-5',
+    'business': 'claude-opus-5-5',
 }
 
 
