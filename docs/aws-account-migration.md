@@ -227,7 +227,6 @@ it out resets a custom name to the default, which replaces the role (new ARN).
    ```bash
    gh variable set AWS_DEPLOY_ROLE_ARN --body arn:aws:iam::621203631557:role/github-actions-deploy
    gh variable set AWS_REGION --body us-east-1
-   gh secret set EC2_INSTANCE_ID --body NEW_INSTANCE
    ```
 
    Then merge the cutover PR (`chore/aws-cutover-621203631557`). Its first deploy goes to
