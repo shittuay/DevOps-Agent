@@ -2323,9 +2323,8 @@ after five failures still does. Duplicates left by three parallel reviews mergin
 were removed (`AI_ENDPOINTS`, `query_bigquery` in `safety.py`). Guard:
 `tests/test_review_2026_11_18.py`.
 
-Still open: sandbox mode is ignored on `api/v1` and `/v1/agent`; `POST /api/push/devices` moves a
-known APNs token to any signed-in account; signup says "Email already registered"; an org's only
-owner can demote or remove themselves, leaving no owner.
+Still open: `POST /api/push/devices` moves a known APNs token to any signed-in account; signup
+says "Email already registered". (Sandbox on the APIs and the last-owner check: fixed 2026-12-09.)
 2026-11-19 scheduled review: **the generic read escape hatches no longer hand out secrets
 unconfirmed.** `aws_api_read('secretsmanager','get_secret_value')`, `ssm get_parameter(s)` (SecureString
 plaintext), STS/SSO/ECR/Redshift credential calls, `azure_api_read` on a `*key*`/`*credential*`/`*sas*`
@@ -2362,8 +2361,7 @@ reads only with `WithDecryption`, as the tool does: a plain `get_parameter` on
 The gate still fires for calls the tools refuse anyway (the user approves, then gets a
 refusal); pick one policy (refuse, or gate and allow) in a reviewed change.
 
-Still open (not fixed): login messages reveal which accounts exist; sandbox mode is ignored on
-`api/v1` and `/v1/agent`. Checked 2026-11-19 and no longer open: the map's `esc()` escapes quotes,
+Still open (not fixed): login messages reveal which accounts exist. Checked 2026-11-19 and no longer open: the map's `esc()` escapes quotes,
 `query_bigquery` is classified (11-14), MCP PKCE (11-12), Settings > Learning XSS (11-11).
 2026-11-16 scheduled review: **the read escape hatches refuse secret-returning calls.**
 `aws_api_read` / `azure_api_read` / `k8s_api_read` run with no confirmation, and they would
@@ -2377,9 +2375,8 @@ method-name words (`_is_azure_secret_read`), Kubernetes by `secret` in the metho
 round. `gcp_api_read` was checked: Secret Manager's `access` isn't a read prefix, so it already
 goes through `gcp_api_write` and confirmation. Guard: `tests/test_api_read_secret_refusal.py`.
 
-Still open (not fixed): login messages reveal which accounts exist; sandbox mode is ignored on
-`api/v1` and `/v1/agent`; `POST /api/push/devices` moves a known APNs token to any signed-in
-account. (`query_bigquery` was fixed 2026-11-14; the map's `esc()` now escapes quotes and is not
+Still open (not fixed): login messages reveal which accounts exist; `POST /api/push/devices`
+moves a known APNs token to any signed-in account. (`query_bigquery` was fixed 2026-11-14; the map's `esc()` now escapes quotes and is not
 used inside inline handlers.)
 
 2026-11-11 scheduled review: **Settings > Learning escapes the session summary** (summary,
@@ -2390,6 +2387,18 @@ transcript that includes cloud tool results, so a crafted resource tag could pla
 non-numeric deltas (one used to 500 the whole summary). It also sends the transcript to
 Anthropic, so it is now in `AI_ENDPOINTS` and the app's consent screen. Guard:
 `tests/test_learning_summary_hardening.py`.
+
+2026-12-09 scheduled review: **Sandbox mode applies on the developer APIs.** `/api-gateway/v1/agent`
+(+`/stream`) never passed `sandbox_mode`, and `/api/v1`'s two chat routes applied it only when
+Learning mode was also on, so a Sandbox user got real tool calls against their account through
+either API. All four now use `services/agent_preferences.agent_preferences(prefs)`, which returns
+the prompt context and the sandbox flag (sandbox independent of learning, as in the web chat).
+**An organization keeps at least one owner:** `routes/organizations._is_last_owner()` refuses
+demoting or removing the only active owner. The Kimi rate-limit retry in `core.py` now goes through
+`kimi_create_with_fallback`. Guards: `tests/test_api_sandbox_mode.py`,
+`tests/test_org_role_escalation.py`. Reviewed and fine: the home-PC deploy scripts (`deploy/home/`).
+Smell noted, not changed: `api/v1/conversations.py` hardcodes "Starter plan ($29/month) for 500
+credits" in two trial prompts instead of reading `TIER_DEFINITIONS`.
 
 ### Known gaps found by the 2026-10-14 docs audit (not yet fixed)
 

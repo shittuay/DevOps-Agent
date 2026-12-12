@@ -152,3 +152,41 @@ def test_owner_can_remove_admin(client, org_with_admin_and_member, test_user):
 
     membership = OrganizationMember.query.filter_by(organization_id=org.id, user_id=admin_user.id).first()
     assert membership is None or not membership.is_active
+
+
+def test_only_owner_cannot_demote_themselves(client, org_with_admin_and_member, test_user):
+    """An org's only owner demoting or removing themselves left it with no owner."""
+    from models import OrganizationMember
+
+    org, admin_user, other_member = org_with_admin_and_member
+    _login_as(client, test_user.email)
+
+    client.post(f'/organizations/{org.id}/members/{test_user.id}/role', data={'role': 'admin'})
+
+    membership = OrganizationMember.query.filter_by(organization_id=org.id, user_id=test_user.id).first()
+    assert membership.role == 'owner'
+
+
+def test_only_owner_cannot_remove_themselves(client, org_with_admin_and_member, test_user):
+    from models import OrganizationMember
+
+    org, admin_user, other_member = org_with_admin_and_member
+    _login_as(client, test_user.email)
+
+    client.post(f'/organizations/{org.id}/members/{test_user.id}/remove')
+
+    membership = OrganizationMember.query.filter_by(organization_id=org.id, user_id=test_user.id).first()
+    assert membership.is_active and membership.role == 'owner'
+
+
+def test_owner_can_step_down_once_another_owner_exists(client, org_with_admin_and_member, test_user):
+    from models import OrganizationMember
+
+    org, admin_user, other_member = org_with_admin_and_member
+    _login_as(client, test_user.email)
+
+    client.post(f'/organizations/{org.id}/members/{admin_user.id}/role', data={'role': 'owner'})
+    client.post(f'/organizations/{org.id}/members/{test_user.id}/role', data={'role': 'admin'})
+
+    membership = OrganizationMember.query.filter_by(organization_id=org.id, user_id=test_user.id).first()
+    assert membership.role == 'admin'
