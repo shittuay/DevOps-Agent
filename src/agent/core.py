@@ -978,6 +978,9 @@ class DevOpsAgent:
         self._tool_event_callback = callback
 
     _DESTRUCTIVE_PREFIXES = ('delete_', 'terminate_', 'destroy_', 'remove_', 'drop_', 'purge_')
+    # resource_type values services/infrastructure_sync.py stores that contain '_'.
+    _TWO_WORD_RESOURCE_TYPES = ('load_balancer', 'security_group', 'cloudwatch_alarm',
+                                'elastic_ip', 'api_gateway')
 
     def _audit_infrastructure_change(self, tool_name: str, tool_input: dict, result: dict) -> None:
         """
@@ -1025,6 +1028,16 @@ class DevOpsAgent:
                 tool_input.get('cluster_name') or
                 tool_input.get('function_name') or
                 tool_input.get('resource_id') or
+                # Before 2026-12-11 these were missing, so deleting a security
+                # group, volume, table, load balancer, topic or queue was audited
+                # with no resource id and never left the synced inventory.
+                tool_input.get('group_id') or
+                tool_input.get('volume_id') or
+                tool_input.get('table_name') or
+                tool_input.get('load_balancer_arn') or
+                tool_input.get('topic_arn') or
+                tool_input.get('queue_url') or
+                tool_input.get('cluster_id') or
                 tool_input.get('name') or
                 (tool_input.get('instance_ids') or [''])[0]  # terminate_ec2_instances uses a list
             )
@@ -1043,8 +1056,13 @@ class DevOpsAgent:
                     slug = tool_name
                     for prefix in self._DESTRUCTIVE_PREFIXES:
                         slug = slug.replace(prefix, '', 1)
-                    # slug is now e.g. 'ec2_instance', 'rds_instance', 's3_bucket'
-                    resource_type = slug.split('_')[0]
+                    # slug is now e.g. 'ec2_instance', 'rds_instance', 's3_bucket'.
+                    # Two-word types use the inventory's names, or the purge below
+                    # looked for 'load' / 'security' rows that never exist.
+                    resource_type = next(
+                        (t for t in self._TWO_WORD_RESOURCE_TYPES if slug.startswith(t)),
+                        slug.split('_')[0],
+                    )
             elif is_manage_update:
                 action_type = 'update'
                 resource_type = 'ec2'
