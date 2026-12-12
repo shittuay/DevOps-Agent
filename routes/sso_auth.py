@@ -201,7 +201,11 @@ def _begin_saml_login(org, next_url: str = '', test: bool = False):
 
 @sso_auth_bp.route('/acs', methods=['POST'])
 def saml_acs():
-    """SAML Assertion Consumer Service — IdP POSTs the signed SAMLResponse here."""
+    """SAML Assertion Consumer Service — IdP POSTs the signed SAMLResponse here.
+
+    The IdP's cross-site form POST carries no CSRF token, so this view is
+    csrf-exempt (app.py); the signed, single-use assertion authenticates it.
+    """
     from models import Organization
     from services import saml_service
 
@@ -227,6 +231,7 @@ def saml_acs():
             expected_request_id)
         if is_test:
             return _render_test_result(org, identity)
+        saml_service.claim_assertion(org.id, identity)
         user, created = sso_service.find_or_provision_user(org, identity)
     except sso_service.SSOError as e:
         logger.warning("SAML ACS failed for org %s: %s", org.id, e)

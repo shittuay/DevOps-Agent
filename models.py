@@ -1889,6 +1889,25 @@ class OrganizationDomain(db.Model):
         return f'<OrganizationDomain {self.domain} org={self.organization_id}>'
 
 
+class SamlAssertionUse(db.Model):
+    """A SAML assertion that has already logged someone in.
+
+    A signed assertion is a bearer token until it expires. Recording its ID
+    (unique per issuing organization) makes each one single-use, across all
+    gunicorn workers, so a copy from browser history, a proxy log or a
+    shoulder-surfed POST can't sign in again. Rows are purged after expiry.
+    """
+    __tablename__ = 'saml_assertion_uses'
+    __table_args__ = (db.UniqueConstraint('organization_id', 'assertion_id',
+                                          name='uq_saml_assertion_use'),)
+
+    id = db.Column(db.Integer, primary_key=True)
+    organization_id = db.Column(db.Integer, db.ForeignKey('organizations.id'), nullable=False)
+    assertion_id = db.Column(db.String(255), nullable=False)
+    expires_at = db.Column(db.DateTime, nullable=False, index=True)
+    created_at = db.Column(db.DateTime, default=utcnow)
+
+
 class OrganizationInvitation(db.Model):
     """A pending invitation to join an organization, bound to one email address.
 
