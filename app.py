@@ -4350,6 +4350,8 @@ def sync_infrastructure():
     try:
         from tasks.cloud_tasks import sync_user_infrastructure_task
         task = sync_user_infrastructure_task.delay(current_user.id)
+        # Only the user who queued a sync may poll it (task ids are global).
+        session['sync_task_ids'] = (session.get('sync_task_ids') or [])[-9:] + [task.id]
         return jsonify({'task_id': task.id, 'status': 'queued'})
     except Exception as e:
         # Celery/Redis unavailable — run synchronously
@@ -4372,6 +4374,8 @@ def sync_infrastructure():
 @login_required
 def sync_status(task_id):
     """Poll the status of a queued infrastructure sync task."""
+    if task_id not in (session.get('sync_task_ids') or []):
+        return jsonify({'status': 'error', 'error': 'Unknown sync task'}), 404
     try:
         from celery_app import celery as _celery
         task = _celery.AsyncResult(task_id)
@@ -4389,11 +4393,13 @@ def sync_status(task_id):
                 'total_savings': result.get('total_savings', 0),
             })
         elif task.state == 'FAILURE':
-            return jsonify({'status': 'failed', 'error': str(task.result)})
+            app.logger.warning(f"Sync task {task_id} failed: {task.result}")
+            return jsonify({'status': 'failed', 'error': 'The sync failed. Try again shortly.'})
         else:
             return jsonify({'status': task.state.lower()})
     except Exception as e:
-        return jsonify({'status': 'error', 'error': str(e)}), 500
+        app.logger.error(f"Sync status lookup failed for {task_id}: {e}")
+        return jsonify({'status': 'error', 'error': 'Could not read the sync status.'}), 500
 
 
 @app.route('/api/dashboard/recommendations/<int:rec_id>/dismiss', methods=['POST'])

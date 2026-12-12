@@ -24,3 +24,9 @@ from prometheus_client import multiprocess
 def child_exit(server, worker):
     if os.environ.get('PROMETHEUS_MULTIPROC_DIR'):
         multiprocess.mark_process_dead(worker.pid)
+
+# First field: the X-Forwarded-For chain the app's ProxyFix reads (it trusts the last
+# entry). Behind nginx or a Cloudflare Tunnel the connecting address (%(h)s, second
+# field) is always 127.0.0.1, which says nothing about the visitor; login rate limits
+# and lockouts key on the forwarded address, so it has to be visible to check.
+access_log_format = '%({x-forwarded-for}i)s %(h)s %(l)s %(u)s %(t)s "%(r)s" %(s)s %(b)s "%(f)s" "%(a)s"'

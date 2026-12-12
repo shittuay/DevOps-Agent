@@ -18,6 +18,7 @@ from .prompt_cache import (
     build_volatile_tail,
     apply_message_breakpoint,
 )
+from . import claude_request
 from src.utils.timeutils import utcnow
 
 
@@ -977,6 +978,9 @@ class DevOpsAgent:
         self._tool_event_callback = callback
 
     _DESTRUCTIVE_PREFIXES = ('delete_', 'terminate_', 'destroy_', 'remove_', 'drop_', 'purge_')
+    # resource_type values services/infrastructure_sync.py stores that contain '_'.
+    _TWO_WORD_RESOURCE_TYPES = ('load_balancer', 'security_group', 'cloudwatch_alarm',
+                                'elastic_ip', 'api_gateway')
 
     def _audit_infrastructure_change(self, tool_name: str, tool_input: dict, result: dict) -> None:
         """
@@ -1024,6 +1028,16 @@ class DevOpsAgent:
                 tool_input.get('cluster_name') or
                 tool_input.get('function_name') or
                 tool_input.get('resource_id') or
+                # Before 2026-12-11 these were missing, so deleting a security
+                # group, volume, table, load balancer, topic or queue was audited
+                # with no resource id and never left the synced inventory.
+                tool_input.get('group_id') or
+                tool_input.get('volume_id') or
+                tool_input.get('table_name') or
+                tool_input.get('load_balancer_arn') or
+                tool_input.get('topic_arn') or
+                tool_input.get('queue_url') or
+                tool_input.get('cluster_id') or
                 tool_input.get('name') or
                 (tool_input.get('instance_ids') or [''])[0]  # terminate_ec2_instances uses a list
             )
@@ -1042,8 +1056,13 @@ class DevOpsAgent:
                     slug = tool_name
                     for prefix in self._DESTRUCTIVE_PREFIXES:
                         slug = slug.replace(prefix, '', 1)
-                    # slug is now e.g. 'ec2_instance', 'rds_instance', 's3_bucket'
-                    resource_type = slug.split('_')[0]
+                    # slug is now e.g. 'ec2_instance', 'rds_instance', 's3_bucket'.
+                    # Two-word types use the inventory's names, or the purge below
+                    # looked for 'load' / 'security' rows that never exist.
+                    resource_type = next(
+                        (t for t in self._TWO_WORD_RESOURCE_TYPES if slug.startswith(t)),
+                        slug.split('_')[0],
+                    )
             elif is_manage_update:
                 action_type = 'update'
                 resource_type = 'ec2'
@@ -1142,11 +1161,7 @@ class DevOpsAgent:
             # Also purge from the sync list (delete only — a create doesn't
             # remove anything from the user's synced inventory).
             if resource_id and is_destructive:
-                InfrastructureResource.query.filter_by(
-                    user_id=user_id,
-                    resource_type=resource_type,
-                    resource_id=resource_id,
-                ).delete()
+                self._purge_synced_resource(user_id, resource_type, resource_id)
 
             db.session.commit()
             self.logger.info(f"Audit log created for chat {action_type}: {tool_name} / {resource_id}")
@@ -1162,7 +1177,38 @@ class DevOpsAgent:
                 except Exception as e:
                     self.logger.warning(f"Webhook dispatch skipped for {tool_name}: {e}")
         except Exception as e:
+            # Roll back, or the failed transaction poisons the shared session and
+            # the caller's next commit fails too (the approval path then never
+            # records its result; 2026-12-11).
+            try:
+                from models import db
+                db.session.rollback()
+            except Exception:
+                pass
             self.logger.warning(f"Failed to create audit log for {tool_name}: {e}")
+
+    @staticmethod
+    def _purge_synced_resource(user_id, resource_type, resource_id) -> None:
+        """Remove a deleted resource from the synced inventory.
+
+        Cost recommendations, security findings and alerts reference the row by
+        foreign key, so deleting it alone raised ForeignKeyViolation. Pending
+        recommendations for a resource that no longer exists are dropped; findings
+        and alerts are kept as history with the link cleared.
+        """
+        from models import db, InfrastructureResource, CostOptimization, SecurityFinding, Alert
+
+        ids = [r.id for r in InfrastructureResource.query.filter_by(
+            user_id=user_id, resource_type=resource_type, resource_id=resource_id)]
+        if not ids:
+            return
+        CostOptimization.query.filter(
+            CostOptimization.resource_id.in_(ids)).delete(synchronize_session=False)
+        for model in (SecurityFinding, Alert):
+            model.query.filter(model.resource_id.in_(ids)).update(
+                {'resource_id': None}, synchronize_session=False)
+        InfrastructureResource.query.filter(
+            InfrastructureResource.id.in_(ids)).delete(synchronize_session=False)
 
     def _record_state_override_handler(self, resource_id: str, corrected_state: str,
                                        evidence: str = '') -> Dict[str, Any]:
@@ -2133,13 +2179,7 @@ class DevOpsAgent:
             for iteration in range(max_iterations):
                 try:
                     effective_tools = getattr(self, '_tools_override', None) or self.tool_definitions
-                    api_params = {
-                        'model': model_override or self.config.claude_model,
-                        'max_tokens': self.config.claude_max_tokens,
-                        'temperature': self.config.claude_temperature,
-                        'tools': effective_tools if effective_tools else None,
-                        'messages': self.conversation.get_messages_for_api(),
-                    }
+                    api_params = self._claude_request_params(model_override, effective_tools)
                     if self.config.get('prompt_cache.enabled', True):
                         core, tail = self._build_system_prompt_parts(
                             user_preferences_context, trial_context=trial_context
@@ -2156,7 +2196,7 @@ class DevOpsAgent:
                     collected_content = []
                     current_text = ""
 
-                    with self.client.messages.stream(**api_params) as stream:
+                    with claude_request.open_stream(self.client, api_params) as stream:
                         for event in stream:
                             if hasattr(event, 'type'):
                                 if event.type == 'content_block_start':
@@ -2172,7 +2212,13 @@ class DevOpsAgent:
 
                     self._log_claude_usage(response, streaming=True)
 
-                    self.conversation.add_assistant_message(response.content)
+                    if response.stop_reason == 'refusal':
+                        self.logger.warning("Claude declined the request: %s", getattr(response, 'stop_details', None))
+                        yield "\n\n" + claude_request.REFUSAL_MESSAGE
+                        return
+
+                    content = claude_request.echoable_content(response.content)
+                    self.conversation.add_assistant_message(content)
 
                     if response.stop_reason == 'end_turn':
                         # The reply has already streamed, so a claim can't be replaced
@@ -2191,7 +2237,7 @@ class DevOpsAgent:
                     elif response.stop_reason == 'tool_use':
                         yield "\n\n_[Executing tool...]_\n\n"
                         self._pending_approval = None
-                        self._handle_tool_uses(response.content)
+                        self._handle_tool_uses(content)
                         if self._pending_approval:
                             approval = self._pending_approval
                             self._pending_approval = None
@@ -2332,6 +2378,19 @@ class DevOpsAgent:
         core, tail = self._build_system_prompt_parts(user_preferences_context, trial_context)
         return f"{core}\n\n{tail}"
 
+    def _claude_request_params(self, model_override: Optional[str], tools) -> Dict[str, Any]:
+        """One Claude request's arguments, minus the system prompt (see claude_request)."""
+        return claude_request.build_request(
+            model=model_override or self.config.claude_model,
+            max_tokens=self.config.claude_max_tokens,
+            tools=tools,
+            messages=self.conversation.get_messages_for_api(),
+            effort=self.config.get('claude.effort', claude_request.DEFAULT_EFFORT),
+            thinking_max_tokens=self.config.get(
+                'claude.thinking_max_tokens', claude_request.DEFAULT_THINKING_MAX_TOKENS
+            ),
+        )
+
     def _log_claude_usage(self, response, streaming: bool = False) -> None:
         """Log Anthropic token usage (incl. prompt-cache hits) from a response."""
         usage = getattr(response, 'usage', None)
@@ -2388,13 +2447,7 @@ class DevOpsAgent:
 
             try:
                 effective_tools = getattr(self, '_tools_override', None) or self.tool_definitions
-                api_params = {
-                    'model': model_override or self.config.claude_model,
-                    'max_tokens': self.config.claude_max_tokens,
-                    'temperature': self.config.claude_temperature,
-                    'tools': effective_tools if effective_tools else None,
-                    'messages': self.conversation.get_messages_for_api(),
-                }
+                api_params = self._claude_request_params(model_override, effective_tools)
 
                 if self.config.get('prompt_cache.enabled', True):
                     core, tail = self._build_system_prompt_parts(
@@ -2410,15 +2463,19 @@ class DevOpsAgent:
                         api_params['system'] = system_prompt
 
                 # Use streaming to prevent network timeouts on long requests
-                with self.client.messages.stream(**api_params) as stream:
+                with claude_request.open_stream(self.client, api_params) as stream:
                     # The stream context manager handles all the event processing
                     # and assembles the final message for us
                     response = stream.get_final_message()
 
                 self._log_claude_usage(response)
 
-                # Add assistant's response to conversation
-                self.conversation.add_assistant_message(response.content)
+                if response.stop_reason == 'refusal':
+                    self.logger.warning("Claude declined the request: %s", getattr(response, 'stop_details', None))
+                    return claude_request.REFUSAL_MESSAGE
+
+                content = claude_request.echoable_content(response.content)
+                self.conversation.add_assistant_message(content)
 
                 # Check stop reason
                 if response.stop_reason == 'end_turn':
@@ -2441,7 +2498,7 @@ class DevOpsAgent:
 
                 elif response.stop_reason == 'tool_use':
                     # Claude wants to use tools
-                    self._handle_tool_uses(response.content)
+                    self._handle_tool_uses(content)
                     # Continue loop to get final response
 
                 elif response.stop_reason == 'max_tokens':
@@ -2637,7 +2694,7 @@ class DevOpsAgent:
                     if any(k in _retry_str for k in ('429', 'rate_limit', 'timeout', 'RateLimitError', 'APITimeoutError')):
                         self.logger.warning(f"Kimi transient error (retrying once): {_retry_str}")
                         time.sleep(2)
-                        response = client.chat.completions.create(**params)
+                        response = kimi_create_with_fallback(client, params)
                     else:
                         raise
                 model = params['model']

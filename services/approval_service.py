@@ -587,6 +587,33 @@ def _run_approved(req, decided_by, note: Optional[str], self_confirmed: bool,
     return {'success': True, 'status': 'running', 'approval_id': req_id}
 
 
+def _record_outcome(req, result, payload) -> None:
+    """Mark the request executed with its result.
+
+    Anything during the tool run (audit, verification, the tool itself) that hit a
+    database error without rolling back leaves the session unusable, and the commit
+    here then fails: the action has run but the request stays 'approved', the chat
+    never gets the result and asks to confirm again (2026-12-11). Roll back and
+    write the outcome once more on a clean session.
+    """
+    from models import db
+
+    for attempt in (1, 2):
+        req.download_payload = payload
+        req.status = 'executed'
+        req.execution_result = result
+        req.executed_at = utcnow()
+        try:
+            db.session.commit()
+            return
+        except Exception as e:
+            db.session.rollback()
+            if attempt == 2:
+                raise
+            logger.warning(f"Recording the result of approval {req.id} failed; retrying "
+                           f"after a rollback: {e}")
+
+
 def _finish_run(req, decided_by, self_confirmed: bool, return_raw: bool = False) -> dict:
     """Execute an already-claimed request and record the outcome.
 
@@ -603,14 +630,11 @@ def _finish_run(req, decided_by, self_confirmed: bool, return_raw: bool = False)
         raw = {'success': False, 'error': str(e)}
 
     result, download = stored_result(req.tool_name, raw, req.id, req.tool_input)
-    req.download_payload = _encrypt_download(download) if download else None
-    if download and not req.download_payload:
+    payload = _encrypt_download(download) if download else None
+    if download and not payload:
         result['note'] = ("The values this call returned could not be kept for download. "
                           "They are not stored anywhere; create a new one if you need it.")
-    req.status = 'executed'
-    req.execution_result = result
-    req.executed_at = utcnow()
-    db.session.commit()
+    _record_outcome(req, result, payload)
 
     if req.conversation_id:
         try:
@@ -624,6 +648,7 @@ def _finish_run(req, decided_by, self_confirmed: bool, return_raw: bool = False)
             db.session.add(msg)
             db.session.commit()
         except Exception as e:
+            db.session.rollback()
             logger.warning(f"Failed to append result to conversation: {e}")
 
     returned = raw if return_raw else result
@@ -657,6 +682,7 @@ def _finish_run(req, decided_by, self_confirmed: bool, return_raw: bool = False)
                 html,
             )
     except Exception as e:
+        db.session.rollback()
         logger.warning(f"Failed to notify requester after approval: {e}")
 
     return {'success': True, 'result': returned}

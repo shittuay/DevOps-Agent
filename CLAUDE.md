@@ -1273,10 +1273,16 @@ See [docs/execution-integrity.md](docs/execution-integrity.md) for the full
   `update` row) — see CLAUDE_RUNBOOK.md. A future action-aware tool
   (`manage_vm`, `manage_compute_instance`) needs the same explicit branch;
   it will not be picked up by the prefix check.
+  **Removing the deleted resource from the synced inventory goes through
+  `_purge_synced_resource()`**, which first drops its `CostOptimization` rows and clears
+  `resource_id` on `SecurityFinding`/`Alert` (all three have a foreign key to
+  `infrastructure_resources`). A bare delete raised `ForeignKeyViolation`; the audit's `except`
+  didn't roll back, so the approval worker's next commit failed and an approved terminate never
+  reached `executed` (2026-12-11). The `except` now rolls back.
 
 Deferred (decisions recorded in the doc): Terraform generation, a `retry_queue`
-subsystem, SG-rule / tag update verification, `check-errors.yml` wiring for
-`destructive-audit-alert`.
+subsystem, SG-rule / tag update verification, surfacing `destructive-audit-alert`
+rows in a report (the `check-errors.yml` workflow meant for it was removed with EC2).
 
 **Partly fixed; flagged by the 2026-09-07 scheduled audit: four tool-execution paths bypass
 `DevOpsAgent._invoke_tool`.** `services/approval_service.py`'s `_execute_tool()` (approve-and-run
@@ -1445,10 +1451,36 @@ allowance from `TIER_DEFINITIONS`. Guard: `tests/test_free_credits_monthly.py`.
 |------|----------|-------|-------|------------|
 | free | Kimi | `kimi-k3.1-pro` | Yes | 4096 |
 | starter ($29/mo) | Kimi | `kimi-k3.1-pro` | Yes | 4096 |
-| professional ($99/mo) | Anthropic | `claude-sonnet-4-6` | Yes | 8192 |
-| business ($299/mo) | Anthropic | `claude-opus-4-6` | Yes | 8192 |
+| professional ($99/mo) | Anthropic | `claude-sonnet-5-5` | Yes | 32000 (thinking floor) |
+| business ($299/mo) | Anthropic | `claude-opus-5-5` | Yes | 32000 (thinking floor) |
 
 Users can override tier default via chat toolbar toggle (`/api/model/switch`).
+
+### Claude request shape (anthropic SDK 2.x, 2026-12-11)
+
+`anthropic==2.20.0` sends API version `2026-10-21`, which **rejects `temperature`/`top_p`/`top_k`
+on every model**. Never add one to a Claude request (`claude.temperature` in config is read only by
+the Kimi `moonshot-v1` path). Every agent-loop request goes through `src/agent/claude_request.py`:
+- `build_request()` gives `claude-opus-5-5`/`claude-sonnet-5-5` (`THINKING_MODELS`) adaptive
+  thinking, `output_config.effort` (`claude.effort`, default `medium`), `max_tokens` at least
+  `claude.thinking_max_tokens` (32000, since thinking counts toward it), `fallbacks: 'default'`
+  and the betas below; `open_stream()` sends those on `client.beta.messages.stream`. Older models
+  (the Haiku 4.5 Starter override) get the plain request: they reject `effort` and adaptive thinking.
+- **`prefix_mismatch_behavior: 'drop_block'` is load-bearing.** The 5.5 models bind thinking
+  blocks to the exact prior conversation, and this loop edits its own history (tool-result
+  compaction, `_trim_history`, `search_tools` widening the tool list mid-turn). Without it a
+  replayed block may 400.
+- **Refusals:** a declined request (`stop_reason == 'refusal'`) is retried on Anthropic's
+  recommended model in the same call; if that declines too the user gets `REFUSAL_MESSAGE`, and
+  nothing from it is stored or run. After a mid-output fallback, `echoable_content()` drops the
+  declined model's thinking/tool_use before the `fallback` block, both from history and from the
+  tool calls that run.
+- Forced `tool_choice` (`any`/`tool`) is a 400 on the 5.5 models. The guardrail pre-screen relies
+  on it, which is why it stays on Haiku 4.5.
+- Text the model writes between tool calls now arrives as (empty, `display: "omitted"`) thinking
+  blocks, so the streaming UI shows less narration between tools than on 4.6. `display: "updates"`
+  (beta `thinking-display-updates-2026-08-18`) would bring it back; not done yet.
+Guard: `tests/test_claude_5_5_requests.py` (includes a wire-level check through the real SDK).
 
 ### Key Implementation Points
 
@@ -1575,12 +1607,11 @@ this silently breaks:
    dead and gets double-counted alongside its replacement's for the rest of
    that service's uptime. Wired via `ExecStart --config gunicorn.conf.py`.
 
-**Deploy gap:** `ci.yml`'s deploy job only does `git reset --hard` + `pip install`
-+ `systemctl restart` — it does not copy `devops-agent.service` to
-`/etc/systemd/system/` or run `daemon-reload`. Any future change to the systemd
-unit (this one included) must be applied to the box manually via SSM, same as
-this feature's initial rollout — the repo copy is documentation of the intended
-unit, not the deployed one, until this gap is closed.
+**Deploy gap:** the home PC's `deploy/home/update.sh` only pulls, installs
+requirements and restarts — it does not copy the systemd unit into
+`/etc/systemd/system/` or run `daemon-reload`. Any change to the unit
+(`deploy/home/devops-agent.service`) must be applied on the PC by hand with sudo;
+the repo copy documents the intended unit, not the deployed one.
 
 ### Email MFA delivery (`email` mfa_method)
 
@@ -1682,8 +1713,8 @@ caller's own account via STS) — never call `upload_file` for a backup directly
 ## Dependency Pinning Policy
 
 `requirements.txt` is **fully `==`-pinned** (since 2026-07-15, PR #50). Never
-add or loosen an entry to `>=`: the EC2 deploy runs `pip install -r
-requirements.txt` on every push to main, so a loose floor means untested
+add or loosen an entry to `>=`: the home PC's deploy runs `pip install -r
+requirements.txt` on every merge to main, so a loose floor means untested
 releases reach production unreviewed — a broken `coverage` release took CI down
 for 5 days this way (see CLAUDE_RUNBOOK.md). To upgrade a dependency: change
 the pin in a PR, let CI run the full suite against it, then merge. Security
@@ -1697,27 +1728,19 @@ GitHub Actions workflows live in `.github/workflows/`:
 - **`ci.yml`** — runs on `push`/`pull_request` to `main`/`develop`. Includes a
   `security` job (`pip-audit`, `safety`, `bandit`) that fires only on those events.
   All security-job steps are `continue-on-error` — audit findings never fail the
-  pipeline; only `test` and `build-check` gate the merge/deploy (`status-check` job).
+  pipeline; only `test`, `build-check` and `server-python-check` gate the merge/deploy
+  (`status-check` job, named "All Checks Passed", which the home PC waits for).
   The test job installs `'coverage>=7.15.2'` explicitly — 7.15.1 crashed the HTML
   coverage report on Jinja-traced templates and took CI down Jul 13–15 (see
   CLAUDE_RUNBOOK.md).
-  On push to `main`, also runs a `deploy` job (after all checks pass) that deploys
-  to EC2 (instance `i-09af962714b13f9bc`) via **AWS SSM** (`AWS-RunShellScript`) —
-  no inbound SSH / port 22 required. Git pull on the instance uses the read-only SSH
-  deploy key (`/home/ubuntu/.ssh/deploy_key`). Port 22 on the security group is
-  restricted to the operator's IP; SSM is the only automated deploy path.
-- **`deploy.yml`** — **manual/backup** deploy-only workflow (`workflow_dispatch`
-  only — no longer push-triggered, so it doesn't race ci.yml's auto-deploy). Uses
-  AWS SSM to run the deploy script on EC2 (no inbound SSH / public IP needed).
-  Authenticates via GitHub OIDC (see below) + requires the `EC2_INSTANCE_ID`
-  GitHub secret. SSM setup is in place in the current account (`188046727805`):
-  IAM role `devops-agent-ssm-role` (`AmazonSSMManagedInstanceCore`) attached to the
-  instance via profile `devops-agent-ssm-profile`, agent Online. The private-repo
-  pull uses a **read-only SSH deploy key** on the box
-  (`/home/ubuntu/.ssh/deploy_key`, wired through the repo's `core.sshCommand`) so no
-  token is ever passed through SSM command parameters/CloudTrail. Deploy targets the
-  real layout: repo `/var/www/devops-agent`, venv `…/venv`, health on port `8000`.
-  `ci.yml` also has a **`sonarcloud`** job (added 2026-09-12) that runs after
+  **`ci.yml` no longer deploys** (2026-12-11): the EC2 instance was terminated and the home
+  PC pulls each green `main` itself (see "Home PC hosting" below). The SSM `deploy` job and
+  the EC2-only workflows (`deploy.yml`, `check-errors.yml`, `mcp-diagnose.yml`,
+  `run-migration.yml`, `server-python.yml`) were deleted; `tests/test_home_deploy.py` fails if
+  an SSM `send-command` workflow comes back. Their equivalents now run on the PC itself:
+  logs are `/var/www/devops-agent/logs/agent.log`, `journalctl -u devops-agent`, and
+  `/var/log/devops-agent-update.log`.
+- `ci.yml` also has a **`sonarcloud`** job (added 2026-09-12) that runs after
   `test` and reuses that job's `coverage.xml` artifact rather than re-running the
   suite — which is why the `coverage-report` artifact now uploads `coverage.xml`
   alongside `htmlcov/`. It reads the `SONAR_TOKEN` secret (the `env:` block at
@@ -1773,20 +1796,9 @@ GitHub Actions workflows live in `.github/workflows/`:
   client-side. Hooks are not installed by cloning — each developer must run
   `git config core.hooksPath .githooks` once. It is bypassable with `git push --no-verify`
   (the CI guard still catches the commit) and only protects machines where it's configured.
-- **`check-errors.yml`** — on-demand (`workflow_dispatch`) production log/error
-  report: pulls `journalctl` errors/warnings, tool-call failure counts, guardrail
-  violations, and 7-day usage stats off the EC2 instance via SSM. Authenticates
-  via the same GitHub OIDC role as `ci.yml`/`deploy.yml` (migrated 2026-07-24 —
-  it was missed by the #64 OIDC migration below, so it kept referencing
-  `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` after those secrets were deleted and
-  broke with "Could not load credentials from any providers" on every run from
-  2026-07-23 onward).
-
-- **`mcp-diagnose.yml`** — on-demand (`workflow_dispatch`). Run it right after a failed
-  claude.ai connector "Connect". It prints MCP/OAuth request lines with status codes (gunicorn
-  and nginx), the app's `MCP auth:` log lines (shows whether the Bearer header arrived and
-  whether the token was found), the `mcp_oauth_*` table schemas, and recent token
-  **metadata** (never token values). Same OIDC + SSM pattern as `check-errors.yml`.
+- **MCP connector debugging** (was `mcp-diagnose.yml`, removed with EC2): after a failed
+  claude.ai connector "Connect", read the `/mcp` request lines and the app's `MCP auth:` lines in
+  the PC's logs.
   **If the log shows `/mcp/oauth/token` 200 and then no `/mcp` request at all, the block is at
   Cloudflare, not in the app.** The Cloudflare custom rule "AI Crawlers" blocks any user agent
   containing `Claude-User` (plus other AI agents) everywhere except `/robots.txt`; Claude's
@@ -1798,25 +1810,39 @@ GitHub Actions workflows live in `.github/workflows/`:
 Note: a feature-branch push does NOT trigger `ci.yml`'s scan (only `main`/`develop`
 do). The scheduled scan is the only timer-based scan.
 
-### Required GitHub Secrets for Deploy
+### Home PC hosting (2026-12-04, owner decision; live since 2026-12-08, EC2 terminated 2026-12-11)
 
-| Secret | Used by | Purpose |
-|--------|---------|---------|
-| `EC2_SSH_KEY` | ~~none~~ | No longer needed — both deploy paths use SSM, not SSH |
-| `AWS_ACCESS_KEY_ID` | ~~none~~ | No longer needed — deploys authenticate via GitHub OIDC (2026-07-18) |
-| `AWS_SECRET_ACCESS_KEY` | ~~none~~ | No longer needed — deploys authenticate via GitHub OIDC (2026-07-18) |
-| `EC2_INSTANCE_ID` | `ci.yml`, `deploy.yml` | EC2 instance ID for SSM targeting |
+To save the EC2 cost while there is no revenue, the site can run from the owner's Windows
+PC: WSL Ubuntu 22.04 (Python 3.10, so `server-python-check` stays on 3.10), the same
+gunicorn unit as `devops-agent.service` but bound to localhost under user `devopsagent`, and
+a Cloudflare Tunnel for the domain. Guide: `docs/home-pc-migration.md`; scripts:
+`deploy/home/`. Load-bearing details:
+- **The app's own AWS identity** was the EC2 instance role; at home it is IAM user
+  `devops-agent-home` (`deploy/home/iam-policy.json`: AssumeRole, GetCallerIdentity, the two
+  secrets, backup PutObject). This works only because customer roles trust
+  `arn:aws:iam::188046727805:root`, the whole account. Don't narrow that principal to a role.
+- **Deploys pull:** `deploy/home/update.sh` (systemd timer, 5 min) deploys `origin/main` only
+  when that commit's "All Checks Passed" check is `success`, rolls back on a failed `/health`
+  (probed with `X-Forwarded-Proto: https`, else it answers a redirect), and never retries a
+  release that failed. **Renaming the `status-check` job's name breaks home deploys.** No
+  self-hosted runner: the repo is public. The EC2 `deploy` job was deleted on 2026-12-11; the
+  `DEPLOY_TARGET` repo variable no longer does anything.
+- **Trial mode** (`devops-agent.service.d/trial.conf`, `DISABLE_SCHEDULER=1`) until cutover:
+  two running copies would each send every scheduled email.
+- `gunicorn.conf.py` logs the X-Forwarded-For chain first: behind nginx or the tunnel the
+  peer address is always 127.0.0.1, and rate limits/lockouts key on the forwarded one. Not yet
+  verified that cloudflared passes the visitor's IP (guide step 6.5 checks before going live).
+- Guard: `tests/test_home_deploy.py`. The setup, restore and update scripts were run against a
+  real Postgres and a local git repo here, not on a Windows PC.
 
-Every AWS-touching workflow (`ci.yml`, `deploy.yml`, `check-errors.yml`,
-`run-migration.yml`) reads the role from the repo **variable** `AWS_DEPLOY_ROLE_ARN`
-and the region from `AWS_REGION`, falling back to the values below — so moving
-accounts is `gh variable set`, not a code change (`tests/test_aws_account_migration.py`
-fails on a hardcoded role or long-lived keys). `run-migration.yml` still used the
-deleted access-key secrets until 2026-10-13 and could not authenticate at all.
-Deploy jobs assume `arn:aws:iam::188046727805:role/github-actions-deploy` via
-GitHub OIDC (`token.actions.githubusercontent.com` provider; trust scoped to
-`repo:shittuay/DevOps-Agent:*`; permissions = SSM SendCommand on the app
-instance + GetCommandInvocation only). No long-lived AWS keys exist in GitHub.
+### GitHub secrets and AWS roles after EC2
+
+No workflow talks to AWS any more, so `EC2_INSTANCE_ID`, `EC2_SSH_KEY` and the
+`AWS_DEPLOY_ROLE_ARN` / `AWS_REGION` variables are unused and can be deleted from the repo
+settings. The OIDC role `github-actions-deploy` (SSM SendCommand on the old instance) and the
+instance profile `devops-agent-ssm-profile` can be deleted in AWS too. If a workflow ever needs
+AWS again, it must use OIDC with a role from `vars.AWS_DEPLOY_ROLE_ARN`, never stored keys:
+`tests/test_aws_account_migration.py` still enforces that for any workflow that configures AWS.
 
 ## Adding a New Model
 
@@ -1851,21 +1877,21 @@ Enforced by `@admin_required` / `@approver_required` decorators in `services/rba
 
 ### Granting Admin Access
 
-There is no self-serve promotion — it must be done directly in the database. On the EC2 server:
+There is no self-serve promotion — it must be done directly in the database. On the home PC
+(the app's `.env` is readable only by `devopsagent`, so this needs sudo):
 
 ```bash
-ssh -i your-key.pem ubuntu@13.222.47.92
+wsl -d Ubuntu-22.04
 cd /var/www/devops-agent
-source venv/bin/activate
-python -c "
+sudo -u devopsagent bash -c 'set -a; . ./.env; set +a; ./venv/bin/python -' <<'PY'
 from app import app
 from models import db, User
 with app.app_context():
     user = User.query.filter_by(email='you@example.com').first()
     user.role = 'admin'
     db.session.commit()
-    print(f'Done — {user.email} is now admin')
-"
+    print(f'Done: {user.email} is now admin')
+PY
 ```
 
 Then visit `https://devopsagent.io/admin/`.
@@ -2256,7 +2282,6 @@ A full read-only review found five issues the owner asked to fix first (CLAUDE_R
   the key's owner (`return_raw`). `secret_detector` now redacts whole PEM blocks, JSON-quoted labels, and
   never splices overlapping matches; use `redact_structure()` for dicts. Guard:
   `tests/test_approval_result_redaction.py`.
-- **`check-errors.yml` no longer prints the database password or full emails.**
 - **API keys: scopes, IP allow-list, header only.** `/api-gateway/v1` routes declare a capability
   (`@api_key_required('read'|'agent'|'execute')`), checked by `api_key_service.key_grants()` /
   `key_ip_allowed()`: `read` reads, `agent` (Settings' default) chats and runs tools, `write` runs tools,
@@ -2298,9 +2323,8 @@ after five failures still does. Duplicates left by three parallel reviews mergin
 were removed (`AI_ENDPOINTS`, `query_bigquery` in `safety.py`). Guard:
 `tests/test_review_2026_11_18.py`.
 
-Still open: sandbox mode is ignored on `api/v1` and `/v1/agent`; `POST /api/push/devices` moves a
-known APNs token to any signed-in account; signup says "Email already registered"; an org's only
-owner can demote or remove themselves, leaving no owner.
+Still open: `POST /api/push/devices` moves a known APNs token to any signed-in account; signup
+says "Email already registered". (Sandbox on the APIs and the last-owner check: fixed 2026-12-09.)
 2026-11-19 scheduled review: **the generic read escape hatches no longer hand out secrets
 unconfirmed.** `aws_api_read('secretsmanager','get_secret_value')`, `ssm get_parameter(s)` (SecureString
 plaintext), STS/SSO/ECR/Redshift credential calls, `azure_api_read` on a `*key*`/`*credential*`/`*sas*`
@@ -2312,6 +2336,30 @@ high risk, and `discloses_secret()` (used by `approval_service.stored_result` an
 download, never stored. GCP needs nothing: Secret Manager's `access` is not a read method, so
 `gcp_api_read` already refuses it. Add an operation to `_AWS_SECRET_READS` when a new credential-returning
 read turns up. Guard: `tests/test_api_read_secret_gate.py`.
+
+2026-12-07 scheduled review: **API-key allow-lists compare addresses, not substrings.**
+`key_ip_allowed` used `ip in allowed_ips`; `/api/v1/api-keys` stored whatever JSON it got, so a
+string allow-list `"11.22.33.44"` let `1.22.33.4` in. It now parses entries as IPs/CIDR networks
+(a string is comma-separated entries) and refuses everyone if no entry parses. `/api/v1/api-keys`
+POST/PATCH validate through `normalize_allowed_ips()` / `normalize_rate_limit()` (1..100000, the
+Settings form's bounds), name, `expires_days` (1..365) and scopes (now incl. `agent`), all before
+changing anything; `/api/v1/users/me` PATCH applies the `/profile` form's rules (hex colour,
+string lengths, language code). `/api/dashboard/sync/status/<task_id>` answers only for task ids
+queued in the caller's session and no longer echoes exception text. Guard:
+`tests/test_review_2026_12_07.py`. Noted, not changed: `routes/api_gateway.create_key` still
+clamps `rate_limit` inline (could use `normalize_rate_limit`); `/api/v1/resources/sync` calls
+Celery `.delay()` with no fallback, though production runs no Celery worker.
+2026-12-11 scheduled review: **change requests run once and roll back once** (`routes/changes.py`).
+`execute_change` committed the captured rollback data before running the change, so a double click
+or a retry after a slow call (an RDS resize waits on AWS) ran it twice; it now loads the row with
+`_locked_change_or_404()` (SELECT ... FOR UPDATE, no-op on SQLite) and does not commit until the
+change has run. Any error containing "not found" marked the change `executed` and purged the
+resource from sync, even for a stop or resize that did nothing; that now applies only to
+`_DELETE_ACTIONS`. A change could be rolled back any number of times (each resize rollback stopped
+the instance again); the original now records `change_details.rolled_back_by` and a second rollback
+is refused. Guard: `tests/test_change_execute_once.py`. Also checked the home-PC deploy scripts:
+no issues; note `ProxyFix(x_host=1, x_prefix=1)` trusts client-sent `X-Forwarded-Host`/`-Prefix`
+(neither nginx nor the tunnel sets them), which only affects the sender's own response today.
 
 2026-11-25 scheduled review: the 11-16, 11-18 and 11-19 fixes above were written in parallel
 and merged together on 11-22, which left **two refusal checks per tool** and turned main's CI
@@ -2325,8 +2373,7 @@ reads only with `WithDecryption`, as the tool does: a plain `get_parameter` on
 The gate still fires for calls the tools refuse anyway (the user approves, then gets a
 refusal); pick one policy (refuse, or gate and allow) in a reviewed change.
 
-Still open (not fixed): login messages reveal which accounts exist; sandbox mode is ignored on
-`api/v1` and `/v1/agent`. Checked 2026-11-19 and no longer open: the map's `esc()` escapes quotes,
+Still open (not fixed): login messages reveal which accounts exist. Checked 2026-11-19 and no longer open: the map's `esc()` escapes quotes,
 `query_bigquery` is classified (11-14), MCP PKCE (11-12), Settings > Learning XSS (11-11).
 2026-12-06 scheduled review: **SAML SSO logins work and each assertion is single-use.** The
 IdP posts `SAMLResponse` to `/auth/sso/acs` as a cross-site form with no CSRF token, and the
@@ -2350,9 +2397,8 @@ method-name words (`_is_azure_secret_read`), Kubernetes by `secret` in the metho
 round. `gcp_api_read` was checked: Secret Manager's `access` isn't a read prefix, so it already
 goes through `gcp_api_write` and confirmation. Guard: `tests/test_api_read_secret_refusal.py`.
 
-Still open (not fixed): login messages reveal which accounts exist; sandbox mode is ignored on
-`api/v1` and `/v1/agent`; `POST /api/push/devices` moves a known APNs token to any signed-in
-account. (`query_bigquery` was fixed 2026-11-14; the map's `esc()` now escapes quotes and is not
+Still open (not fixed): login messages reveal which accounts exist; `POST /api/push/devices`
+moves a known APNs token to any signed-in account. (`query_bigquery` was fixed 2026-11-14; the map's `esc()` now escapes quotes and is not
 used inside inline handlers.)
 
 2026-11-11 scheduled review: **Settings > Learning escapes the session summary** (summary,
@@ -2363,6 +2409,18 @@ transcript that includes cloud tool results, so a crafted resource tag could pla
 non-numeric deltas (one used to 500 the whole summary). It also sends the transcript to
 Anthropic, so it is now in `AI_ENDPOINTS` and the app's consent screen. Guard:
 `tests/test_learning_summary_hardening.py`.
+
+2026-12-09 scheduled review: **Sandbox mode applies on the developer APIs.** `/api-gateway/v1/agent`
+(+`/stream`) never passed `sandbox_mode`, and `/api/v1`'s two chat routes applied it only when
+Learning mode was also on, so a Sandbox user got real tool calls against their account through
+either API. All four now use `services/agent_preferences.agent_preferences(prefs)`, which returns
+the prompt context and the sandbox flag (sandbox independent of learning, as in the web chat).
+**An organization keeps at least one owner:** `routes/organizations._is_last_owner()` refuses
+demoting or removing the only active owner. The Kimi rate-limit retry in `core.py` now goes through
+`kimi_create_with_fallback`. Guards: `tests/test_api_sandbox_mode.py`,
+`tests/test_org_role_escalation.py`. Reviewed and fine: the home-PC deploy scripts (`deploy/home/`).
+Smell noted, not changed: `api/v1/conversations.py` hardcodes "Starter plan ($29/month) for 500
+credits" in two trial prompts instead of reading `TIER_DEFINITIONS`.
 
 ### Known gaps found by the 2026-10-14 docs audit (not yet fixed)
 
@@ -2600,9 +2658,8 @@ the app** (free companion to the paid web tool, guideline 3.1.3(f)). Step 1, the
   `APNS_TEAM_ID`, `APNS_BUNDLE_ID` (all in `MANAGED_SECRET_KEYS`); without them sending is a
   no-op. APNs is HTTP/2-only, hence `h2`/`hpack`/`hyperframe` pins. Guard:
   `tests/test_push_notifications.py`.
-- **The production server venv still runs Python 3.10.12** (Ubuntu 22.04's system Python;
-  `server-python.yml inspect`, 2026-11-27). The 3.11 upgrade has never run: the only runs were
-  `inspect`. An earlier version of this note said 3.11 "since 2026-11-20"; that was wrong. Pillow 13 and dnspython
+- **The production venv runs Python 3.10.12** (Ubuntu 22.04's system Python; true of the old EC2
+  server and of the home PC that replaced it). Pillow 13 and dnspython
   2.9, both `>=3.11`, broke every deploy on 2026-10-30 and again on 2026-11-15 (Dependabot PR
   #321) while CI, which tests on 3.11, was green. The `server-python-check` job in `ci.yml`
   resolves `requirements.txt` on the server's Python and gates `status-check`: **keep its
@@ -2611,20 +2668,10 @@ the app** (free companion to the paid web tool, guideline 3.1.3(f)). Step 1, the
   #336 (2026-11-25) raised Pillow to 13.0.0 and dnspython to 2.9.2 and moved the check to 3.11
   before the server was upgraded, so every deploy failed again until they were pinned back to
   12.3.0 / 2.8.0 and the check returned to 3.10 (2026-11-27). **Raise those pins and the check's
-  `python-version` only in a PR merged after `upgrade` has succeeded** (its log ends `Now running:
-  Python 3.11`). Dependabot has no ignore file any more, so it will propose them again: leave those
-  PRs closed until then; the 3.10 check shows them red.
-  **`.github/workflows/server-python.yml`** (manual; modes `inspect`,
-  `upgrade`, `rollback`). `upgrade` installs python3.11 (deadsnakes if the OS lacks it), builds
-  `venv-py311` from `requirements.txt`, renames the old venv to `venv-py310`, makes
-  `/var/www/devops-agent/venv` a symlink to the new one, restarts, and switches back by itself if
-  `/health` fails. The systemd unit and deploy job keep using `.../venv`. `rollback` points the
-  symlink back at `venv-py310`. It shares the `deploy-production` concurrency group with the deploy.
-  The server disk is small (1.4 GB free on 2026-11-27, old venv 1.4 GB, pip cache 202 MB,
-  journal 504 MB), so `upgrade` would refuse as things stand; free space or grow the EBS volume
-  first. `upgrade` clears the pip and apt
-  caches, installs with `--no-cache-dir`, and refuses to start unless free space is at least the
-  old venv plus 700 MB; `inspect` prints the venv, cache and journal sizes.
+  `python-version` only in a PR merged after the home PC's venv has been rebuilt on 3.11.**
+  Dependabot has no ignore file any more, so it will propose them again: leave those PRs closed
+  until then; the 3.10 check shows them red. (The EC2-only `server-python.yml` upgrade workflow
+  was removed on 2026-12-11; on the PC, build a new venv by hand.)
 
 Step 2 (2026-11-01): the app itself lives in **`mobile/`** (Capacitor 8.5.3, plugins pinned
 exactly, bundle id `io.devopsagent.app`, iPhone only). It loads `https://devopsagent.io/` (`server.url`, with `www/offline.html` as `errorPath`);
