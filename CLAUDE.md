@@ -2349,6 +2349,23 @@ queued in the caller's session and no longer echoes exception text. Guard:
 `tests/test_review_2026_12_07.py`. Noted, not changed: `routes/api_gateway.create_key` still
 clamps `rate_limit` inline (could use `normalize_rate_limit`); `/api/v1/resources/sync` calls
 Celery `.delay()` with no fallback, though production runs no Celery worker.
+2026-12-12 scheduled review: **deleting part of a resource no longer deletes the resource from
+inventory.** `_audit_infrastructure_change` takes the resource id from the first matching input key,
+so `delete_s3_object` / `_bucket_policy` / `_bucket_tags` / `_website` / `_lifecycle_policy` /
+`_replication` / `_objects_batch` and `delete_eks_node_group` / `_fargate_profile` / `_access_entry`
+/ `_addon` were audited as deleting the bucket or cluster: the bucket left the synced inventory with
+its cost recommendations (the 12-11 `_purge_synced_resource` fix made that purge succeed where the
+foreign key had stopped it) and a `resource.deleted` webhook went out for a bucket that still
+exists. Those tools are in `DevOpsAgent._PARTIAL_DELETE_TOOLS`: still audited, with
+`change_details.parent_resource_id`, but no purge and no webhook. **A new delete tool that names
+its parent's id (`bucket_name`, `cluster_name`, `instance_id`...) belongs in that set.** Guard:
+`tests/test_review_2026_12_12.py`. Also reviewed and fine: the Claude 5.5 request shaping
+(`claude_request.py`), approval-outcome retry, the sync rollbacks, and the `@limiter.exempt`
+approval polls (both still check the requester/approver). Smells noted, not changed: the same
+three-line rollback comment is pasted into 15 `sync_aws_*` functions, which also log with
+`print()` instead of `logger`; a Claude refusal leaves the user's message in history with no
+assistant reply after it.
+
 2026-12-11 scheduled review: **change requests run once and roll back once** (`routes/changes.py`).
 `execute_change` committed the captured rollback data before running the change, so a double click
 or a retry after a slow call (an RDS resize waits on AWS) ran it twice; it now loads the row with
