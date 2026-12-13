@@ -2361,6 +2361,20 @@ is refused. Guard: `tests/test_change_execute_once.py`. Also checked the home-PC
 no issues; note `ProxyFix(x_host=1, x_prefix=1)` trusts client-sent `X-Forwarded-Host`/`-Prefix`
 (neither nginx nor the tunnel sets them), which only affects the sender's own response today.
 
+2026-12-13 scheduled review: **only a whole-resource delete purges the synced inventory.**
+`_audit_infrastructure_change` took the type from the tool name's first word and the id from
+`bucket_name`/`cluster_name`/..., so `delete_s3_object` (or a bucket's policy, tags, website,
+lifecycle or replication) was recorded as deleting the bucket: its inventory row and cost
+recommendations were purged and a `resource.deleted` webhook for the bucket went to the
+customer. Same shape for `delete_rds_snapshot` (as `rds`) and `delete_eks_node_group` (the
+cluster). Now `_INVENTORY_DELETE_TYPES` (slug -> synced type) decides; any other destructive
+tool is recorded under its full slug (`s3_object`, `eks_node_group`). **A new synced resource
+type needs its delete tool's slug added there.** Guard: `tests/test_review_2026_12_13.py`.
+Noted, not changed: `/api/approvals/count` and `/status` are now `@limiter.exempt` (no limit at
+all; a generous per-route limit would fix the lockout too); `services/model_failover.chat_with_failover`
+and its Anthropic/OpenAI/Google providers have no callers (only Groq and the status helpers are
+used), and its `stream=True` path can't fail over since the generator is returned before it runs.
+
 2026-11-25 scheduled review: the 11-16, 11-18 and 11-19 fixes above were written in parallel
 and merged together on 11-22, which left **two refusal checks per tool** and turned main's CI
 red (the 11-18 AWS check ran first and returned no `error_code`, which the 11-16 tests require).

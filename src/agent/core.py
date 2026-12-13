@@ -978,9 +978,28 @@ class DevOpsAgent:
         self._tool_event_callback = callback
 
     _DESTRUCTIVE_PREFIXES = ('delete_', 'terminate_', 'destroy_', 'remove_', 'drop_', 'purge_')
-    # resource_type values services/infrastructure_sync.py stores that contain '_'.
-    _TWO_WORD_RESOURCE_TYPES = ('load_balancer', 'security_group', 'cloudwatch_alarm',
-                                'elastic_ip', 'api_gateway')
+    # Deletes of a whole synced resource, by tool-name slug (prefix stripped), mapped to
+    # the resource_type services/infrastructure_sync.py stores. Only these purge the
+    # synced inventory. Any other destructive tool (delete_s3_object,
+    # delete_s3_bucket_policy, delete_eks_node_group, delete_rds_snapshot...) removes
+    # part of, or something attached to, a resource; it is recorded under its own slug
+    # so it can never match, and purge, the parent's inventory row (2026-12-13).
+    _INVENTORY_DELETE_TYPES = {
+        'ec2_instance': 'ec2', 'ec2_instances': 'ec2',
+        's3_bucket': 's3',
+        'rds_instance': 'rds',
+        'security_group': 'security_group',
+        'dynamodb_table': 'dynamodb',
+        'cloudwatch_alarm': 'cloudwatch_alarm',
+        'load_balancer': 'load_balancer',
+        'ebs_volume': 'ebs',
+        'elasticache_cluster': 'elasticache',
+        'lambda_function': 'lambda',
+        'sns_topic': 'sns',
+        'sqs_queue': 'sqs',
+        'ecs_service': 'ecs',
+        'cloudfront_distribution': 'cloudfront',
+    }
 
     def _audit_infrastructure_change(self, tool_name: str, tool_input: dict, result: dict) -> None:
         """
@@ -1056,13 +1075,8 @@ class DevOpsAgent:
                     slug = tool_name
                     for prefix in self._DESTRUCTIVE_PREFIXES:
                         slug = slug.replace(prefix, '', 1)
-                    # slug is now e.g. 'ec2_instance', 'rds_instance', 's3_bucket'.
-                    # Two-word types use the inventory's names, or the purge below
-                    # looked for 'load' / 'security' rows that never exist.
-                    resource_type = next(
-                        (t for t in self._TWO_WORD_RESOURCE_TYPES if slug.startswith(t)),
-                        slug.split('_')[0],
-                    )
+                    # slug is now e.g. 'ec2_instance', 's3_bucket', 's3_object'.
+                    resource_type = self._INVENTORY_DELETE_TYPES.get(slug, slug)
             elif is_manage_update:
                 action_type = 'update'
                 resource_type = 'ec2'
