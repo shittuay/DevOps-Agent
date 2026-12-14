@@ -1004,3 +1004,86 @@ def _recover_interrupted_runs():
         req.executed_at = utcnow()
     if stuck:
         db.session.commit()
+
+
+# An approved run normally reports back within a minute (the slowest read-back,
+# a delete's two "gone" reads, is about a minute). Past this it is probably dead
+# (restart, crash, the host asleep) or hung, well before the 30-minute recovery.
+STUCK_ALERT_MINUTES = 2
+
+
+def _stuck_title(req) -> str:
+    """Unique per request, so an alert is sent once and found again without a new column."""
+    label = (req.tool_name or 'an action').replace('_', ' ')
+    return f"Still running after {STUCK_ALERT_MINUTES} min: {label} (request {req.id})"[:200]
+
+
+def alert_stuck_runs() -> int:
+    """Tell the requester and the platform admins about approved runs that haven't reported back.
+
+    Run by the scheduler every minute. Each stuck request is alerted once per
+    recipient. Before 2026-12-14 a stuck run was invisible until the requester
+    noticed the card had said "Running" for minutes, and nobody else ever knew.
+    Returns the number of newly alerted requests.
+    """
+    from models import ApprovalRequest, AppNotification, User, db
+
+    now = utcnow()
+    stuck = ApprovalRequest.query.filter(
+        ApprovalRequest.status == 'approved',
+        ApprovalRequest.executed_at.is_(None),
+        ApprovalRequest.decided_at <= now - timedelta(minutes=STUCK_ALERT_MINUTES),
+        ApprovalRequest.decided_at > now - timedelta(minutes=RUN_STALE_MINUTES),
+    ).all()
+    if not stuck:
+        return 0
+
+    admin_ids = [u.id for u in User.query.filter(User.role == 'admin').all()]
+    alerted = 0
+    for req in stuck:
+        title = _stuck_title(req)
+        minutes = int((now - req.decided_at).total_seconds() // 60)
+        logger.error(
+            "approval-stuck: request %s (%s) for user %s has been running %s min without "
+            "reporting back", req.id, req.tool_name, req.requester_id, minutes,
+        )
+        recipients = [req.requester_id] + [a for a in admin_ids if a != req.requester_id]
+        already = {n.user_id for n in AppNotification.query.filter(
+            AppNotification.title == title,
+            AppNotification.user_id.in_(recipients),
+        ).all()}
+        new = [uid for uid in recipients if uid not in already]
+        if not new:
+            continue
+        link = f"/chat?cid={req.conversation_id}" if req.conversation_id else '/approvals/mine'
+        for uid in new:
+            if uid == req.requester_id:
+                body = ("It may still finish, or it may have been cut off. It may or may not "
+                        "have made the change: check your account before confirming it again. "
+                        f"If nothing reports back, it is marked interrupted after "
+                        f"{RUN_STALE_MINUTES} minutes.")
+                notif_link = link
+            else:
+                body = (f"Request {req.id} ({req.tool_name}) for user {req.requester_id} has run "
+                        f"for {minutes} min without reporting back. Check the server log for "
+                        f"'approval-stuck' and 'Background run failed'.")
+                notif_link = '/approvals/history'
+            db.session.add(AppNotification(user_id=uid, title=title, body=body,
+                                           category='critical', link=notif_link))
+        try:
+            db.session.commit()
+        except Exception as e:
+            db.session.rollback()
+            logger.warning(f"Stuck-run alert for approval {req.id} failed: {e}")
+            continue
+        alerted += 1
+        try:
+            from services.push_service import build_payload, send_async
+            for uid in new:
+                send_async([uid], build_payload(
+                    title, 'Tap to see what happened.',
+                    data={'approval_id': req.id,
+                          'link': link if uid == req.requester_id else '/approvals/history'}))
+        except Exception as e:
+            logger.warning(f"Push for stuck approval {req.id} failed: {e}")
+    return alerted

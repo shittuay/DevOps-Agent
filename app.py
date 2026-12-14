@@ -5464,12 +5464,37 @@ def search_user_memories():
     return jsonify({'results': results})
 
 
+def _running_version() -> str:
+    """Short commit of the code this process started from, or 'unknown'.
+
+    Read once: deploys (deploy/home/update.sh) pull and then restart, so the
+    commit can't change under a running process. Lets anyone confirm a fix is
+    live with curl instead of a shell on the server.
+    """
+    import subprocess
+    sha = os.environ.get('GIT_COMMIT', '').strip()
+    if not sha:
+        try:
+            sha = subprocess.run(
+                ['git', 'rev-parse', '--short=7', 'HEAD'],
+                cwd=os.path.dirname(os.path.abspath(__file__)),
+                capture_output=True, text=True, timeout=5,
+            ).stdout.strip()
+        except Exception:
+            sha = ''
+    return sha[:7] or 'unknown'
+
+
+_RUNNING_VERSION = _running_version()
+
+
 @app.route('/health', methods=['GET'])
 def health():
     """Health check endpoint."""
     return jsonify({
         'status': 'healthy',
         'timestamp': datetime.now().isoformat(),
+        'version': _RUNNING_VERSION,
     })
 
 
