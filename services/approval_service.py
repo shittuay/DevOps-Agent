@@ -614,6 +614,43 @@ def _record_outcome(req, result, payload) -> None:
                            f"after a rollback: {e}")
 
 
+def _notify_finished(req, result, approved_by=None) -> None:
+    """Tell the requester, in the app and by phone push, that their action has run.
+
+    The in-app body is the same redacted one-line summary the chat card shows. The
+    push carries only the action and whether it worked, like notify_approval.
+    """
+    from models import AppNotification, db
+
+    ok = isinstance(result, dict) and result.get('success') is not False
+    label = (req.tool_name or 'The action').replace('_', ' ')
+    label = label[:1].upper() + label[1:]
+    title = f"{label} {'finished' if ok else 'failed'}"
+    body = summarize_result(req.tool_name, result)
+    if approved_by is not None:
+        body = f"Approved by {approved_by.username}. {body}"
+    link = f"/chat?cid={req.conversation_id}" if req.conversation_id else '/approvals/mine'
+    try:
+        db.session.add(AppNotification(
+            user_id=req.requester_id,
+            title=title[:200],
+            body=body,
+            category='success' if ok else 'warning',
+            link=link,
+        ))
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        logger.warning(f"In-app notification for approval {req.id} failed: {e}")
+    try:
+        from services.push_service import build_payload, send_async
+        send_async([req.requester_id], build_payload(
+            title, 'Tap to see the result.',
+            data={'approval_id': req.id, 'link': link}))
+    except Exception as e:  # a phone notification must never break recording the result
+        logger.warning(f"Push notification for approval {req.id} failed: {e}")
+
+
 def _finish_run(req, decided_by, self_confirmed: bool, return_raw: bool = False) -> dict:
     """Execute an already-claimed request and record the outcome.
 
@@ -653,20 +690,16 @@ def _finish_run(req, decided_by, self_confirmed: bool, return_raw: bool = False)
 
     returned = raw if return_raw else result
     if self_confirmed:
+        # A chat confirmation runs in the background and the card may not be on
+        # screen when it ends; before 2026-12-14 nothing said it had finished.
+        # Developer-API confirmations (no conversation) get the result in the reply.
+        if req.conversation_id:
+            _notify_finished(req, result, approved_by=None)
         return {'success': True, 'result': returned}
 
+    _notify_finished(req, result, approved_by=decided_by)
     try:
         result_summary = 'succeeded' if result.get('success') else 'failed'
-        notif = AppNotification(
-            user_id=req.requester_id,
-            title=f"Request approved: {req.tool_name}",
-            body=f"Approved by {decided_by.username}. Execution {result_summary}.",
-            category='success' if result.get('success') else 'warning',
-            link='/chat',
-        )
-        db.session.add(notif)
-        db.session.commit()
-
         requester = User.query.get(req.requester_id)
         if requester:
             from services.email_service import EmailService
