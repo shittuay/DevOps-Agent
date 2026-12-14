@@ -513,12 +513,53 @@ def _unverified_followup_claim(
     return _fabricated_action_claim(earlier, response_text, executed_tools, sandbox_mode)
 
 
+# approval_service._result_message saves an approved run's outcome to the chat as
+# "**Confirmed by you.** <summary>" or "**Approval granted** by <name>. <summary>",
+# then "Details (<tool_name>):". A failed or cut-off run's summary says so.
+_APPROVAL_RESULT_RE = re.compile(
+    r'^\*\*(?:Confirmed by you\.|Approval granted)\*\*(?P<head>[^\n]*)'
+    r'[\s\S]*?\nDetails \((?P<tool>[a-z0-9_]+)\):',
+    re.MULTILINE,
+)
+
+
+def _approved_tools_in_history(messages: list) -> list:
+    """Tools that ran successfully through an approval earlier in this conversation.
+
+    Those runs happen outside any reply, so _last_tools_used never sees them. Without
+    this, asking "did you create the instance?" after confirming a create replaced the
+    agent's correct "yes" with "nothing was created" (2026-12-14).
+    """
+    tools = []
+    for msg in messages or []:
+        if msg.get('role') != 'assistant':
+            continue
+        content = msg.get('content', '') or ''
+        if isinstance(content, list):
+            content = '\n'.join(b.get('text', '') for b in content
+                                if isinstance(b, dict) and b.get('type') == 'text')
+        if not isinstance(content, str):
+            continue
+        for match in _APPROVAL_RESULT_RE.finditer(content):
+            head = match.group('head')
+            if ' failed: ' in head or 'cut off' in head:
+                continue
+            tools.append(match.group('tool'))
+    return tools
+
+
+def _substantiating_tools(messages: list, executed_tools: list) -> list:
+    """Tools run this turn plus those run through an approval earlier in the conversation."""
+    return list(executed_tools or []) + _approved_tools_in_history(messages)
+
+
 def _action_claim_verdict(messages: list, response_text: str, executed_tools: list,
                           sandbox_mode: bool = False) -> str:
     """'replace', 'note' or '' for a finished reply on the Claude paths.
 
     The Kimi paths call the two checks inline; Claude had neither until 2026-10-19.
     """
+    executed_tools = _substantiating_tools(messages, executed_tools)
     current = _latest_user_text(messages)
     claimed = _fabricated_action_claim(current, response_text, executed_tools, sandbox_mode)
     if claimed:
@@ -2818,9 +2859,10 @@ class DevOpsAgent:
                 # Claiming a mutation that no tool performed is checked first and
                 # independently: unlike the severity check below, it must NOT be
                 # disarmed by unrelated tool calls or by real IDs already in history.
+                _substantiated = _substantiating_tools(messages, self._last_tools_used[executed_from:])
                 if _fabricated_action_claim(
                     _latest_user_text(messages), text,
-                    self._last_tools_used[executed_from:],
+                    _substantiated,
                     getattr(self, '_sandbox_mode', False),
                 ):
                     self.logger.warning(
@@ -2829,7 +2871,7 @@ class DevOpsAgent:
                     )
                     return _FABRICATED_ACTION_REPLACEMENT
                 if _unverified_followup_claim(
-                    messages, text, self._last_tools_used[executed_from:],
+                    messages, text, _substantiated,
                     getattr(self, '_sandbox_mode', False),
                 ):
                     self.logger.warning("Unverified follow-up action claim in Kimi response — noting")
@@ -3121,9 +3163,11 @@ class DevOpsAgent:
                 if collected_content:
                     # See the non-streaming path: an unsubstantiated mutation claim
                     # is checked first and is not disarmed by unrelated tool calls.
+                    _substantiated = _substantiating_tools(
+                        messages, self._last_tools_used[executed_from:])
                     if _fabricated_action_claim(
                         _latest_user_text(messages), collected_content,
-                        self._last_tools_used[executed_from:],
+                        _substantiated,
                         getattr(self, '_sandbox_mode', False),
                     ):
                         self.logger.warning(
@@ -3133,7 +3177,7 @@ class DevOpsAgent:
                         yield _FABRICATED_ACTION_REPLACEMENT
                         return
                     if _unverified_followup_claim(
-                        messages, collected_content, self._last_tools_used[executed_from:],
+                        messages, collected_content, _substantiated,
                         getattr(self, '_sandbox_mode', False),
                     ):
                         self.logger.warning(
