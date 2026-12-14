@@ -1202,7 +1202,8 @@ class DevOpsAgent:
             # Also purge from the sync list (delete only — a create doesn't
             # remove anything from the user's synced inventory).
             if resource_id and is_destructive:
-                self._purge_synced_resource(user_id, resource_type, resource_id)
+                self._purge_synced_resource(user_id, resource_type, resource_id,
+                                            region=tool_input.get('region'))
 
             db.session.commit()
             self.logger.info(f"Audit log created for chat {action_type}: {tool_name} / {resource_id}")
@@ -1229,7 +1230,33 @@ class DevOpsAgent:
             self.logger.warning(f"Failed to create audit log for {tool_name}: {e}")
 
     @staticmethod
-    def _purge_synced_resource(user_id, resource_type, resource_id) -> None:
+    def _synced_rows_for(user_id, resource_type, resource_id, region=None) -> list:
+        """Inventory rows a delete tool's identifier refers to.
+
+        The sync stores ARNs for Lambda, DynamoDB, SQS and ElastiCache, while their
+        delete tools take a name, table name, queue URL or cluster id, so an exact
+        match never found them and the deleted resource stayed on the Dashboard.
+        Without an exact match, an ARN whose last ':'/'/' segment is the tool's name
+        matches (in the tool's region when it gave one).
+        """
+        from models import InfrastructureResource
+
+        exact = InfrastructureResource.query.filter_by(
+            user_id=user_id, resource_type=resource_type, resource_id=resource_id).all()
+        if exact:
+            return exact
+        short = str(resource_id).rstrip('/').rsplit('/', 1)[-1]
+        if not short:
+            return []
+        rows = InfrastructureResource.query.filter_by(
+            user_id=user_id, resource_type=resource_type).all()
+        return [r for r in rows
+                if (r.resource_id or '').startswith('arn:')
+                and re.split(r'[:/]', r.resource_id)[-1] == short
+                and (not region or not r.region or r.region == region)]
+
+    @staticmethod
+    def _purge_synced_resource(user_id, resource_type, resource_id, region=None) -> None:
         """Remove a deleted resource from the synced inventory.
 
         Cost recommendations, security findings and alerts reference the row by
@@ -1239,8 +1266,8 @@ class DevOpsAgent:
         """
         from models import db, InfrastructureResource, CostOptimization, SecurityFinding, Alert
 
-        ids = [r.id for r in InfrastructureResource.query.filter_by(
-            user_id=user_id, resource_type=resource_type, resource_id=resource_id)]
+        ids = [r.id for r in DevOpsAgent._synced_rows_for(
+            user_id, resource_type, resource_id, region)]
         if not ids:
             return
         CostOptimization.query.filter(

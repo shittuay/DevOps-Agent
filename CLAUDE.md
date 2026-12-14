@@ -2361,6 +2361,18 @@ is refused. Guard: `tests/test_change_execute_once.py`. Also checked the home-PC
 no issues; note `ProxyFix(x_host=1, x_prefix=1)` trusts client-sent `X-Forwarded-Host`/`-Prefix`
 (neither nginx nor the tunnel sets them), which only affects the sender's own response today.
 
+2026-12-14 scheduled review: **deleting an ARN-keyed resource now removes it from the inventory.**
+The sync stores ARNs for Lambda, DynamoDB, SQS and ElastiCache, but their delete tools take a
+name, table name, queue URL or cluster id, so `_purge_synced_resource()`'s exact match never found
+them and a deleted function/table/queue/cluster stayed on the Dashboard with its recommendations.
+`DevOpsAgent._synced_rows_for()` now falls back to an ARN whose last `:`/`/` segment equals the
+tool's identifier (same user and type, and the tool's region when given). Guard:
+`tests/test_purge_by_arn.py`. Also reviewed (no change): the Claude 5.5 request path
+(`claude_request.py`; no Claude call still sends `temperature`), `_record_outcome`'s
+rollback-and-retry, the rate-limit exemption on the two approval polling endpoints, and the
+per-step sync rollbacks. Noted, not changed: `/api/approvals/<id>/status` answers 404 for a missing
+id but 403 for another user's, so request ids can be enumerated (no data leaks).
+
 2026-11-25 scheduled review: the 11-16, 11-18 and 11-19 fixes above were written in parallel
 and merged together on 11-22, which left **two refusal checks per tool** and turned main's CI
 red (the 11-18 AWS check ran first and returned no `error_code`, which the 11-16 tests require).
