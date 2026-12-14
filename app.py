@@ -3330,6 +3330,7 @@ def api_chat():
                             max_tools=model_config.max_tools,
                             trust_tool_results=model_config.trust_tool_results,
                             swarm_max_agents=_swarm_max_agents,
+                            conversation_id=conversation_id,
                         )
                     elif model_config.provider == 'anthropic':
                         resp = agent.process_message_isolated(
@@ -3342,6 +3343,7 @@ def api_chat():
                             sandbox_mode=sandbox_active,
                             max_tools=model_config.max_tools,
                             trust_tool_results=model_config.trust_tool_results,
+                            conversation_id=conversation_id,
                         )
                     else:
                         resp = _process_free_tier_chat(message, conversation_history, preferences_context)

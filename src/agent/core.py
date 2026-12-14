@@ -2037,6 +2037,7 @@ class DevOpsAgent:
         trust_tool_results: bool = True,
         swarm_max_agents: int = 0,
         max_tools: Optional[int] = None,
+        conversation_id: Optional[str] = None,
     ) -> str:
         """
         Process a user message with isolated conversation context (thread-safe).
@@ -2076,6 +2077,12 @@ class DevOpsAgent:
             self.pending_download = None
             self._sandbox_mode = sandbox_mode
             self._current_user_id = user_id
+            # Approvals filed this turn are tied to it: the approved result is saved
+            # to this chat, the finish notification links to it, and the next turn
+            # sees the result. Before 2026-12-14 the /api/chat (Kimi) path never set
+            # it, so every approval filed there had no conversation. Always set,
+            # so a pooled thread never carries another request's value.
+            self._current_conversation_id = conversation_id
             self._pending_approval = None
             self._tools_override = tools_override
             self._trust_tool_results = trust_tool_results
