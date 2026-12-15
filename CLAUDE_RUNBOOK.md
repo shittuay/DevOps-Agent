@@ -4425,3 +4425,9 @@ check their account for a change that never happened.
 them up. `_recover_interrupted_runs()` records `NEVER_STARTED_RESULT` for those rows in one
 conditional UPDATE that also sets `run_started_at`. Guard: `tests/test_approval_worker.py`.
 
+Follow-up (same day): the 2-minute stuck alert (`alert_stuck_runs`) also told the requester a
+run "may have been cut off" while it was still queued for the worker. Rows with `run_queued_at`
+set and `run_started_at` null now get "it hasn't started yet; nothing has been changed so far".
+The in-app + push code it shared in copy with `_notify_finished` is now `_notify_users()`.
+Guard: `tests/test_stuck_approval_alert.py::test_queued_run_not_yet_started_is_not_called_cut_off`.
+

@@ -2413,9 +2413,11 @@ in the database and the next worker (or the web process, via `take_back_if_orpha
 row the worker never started (`run_queued_at` set, `run_started_at` null), though nothing ran; it
 now records `NEVER_STARTED_RESULT` with one conditional UPDATE that also stamps `run_started_at`,
 so a worker can't start it at the same moment. Guard: `tests/test_approval_worker.py`.
-Noted, not changed: `alert_stuck_runs` and `_notify_finished` each build their own
-AppNotification + push block (a shared helper would do); a queued run waiting behind four long
-ones gets the "may have been cut off" stuck alert after 2 minutes though it hasn't started.
+Follow-up the same day: `alert_stuck_runs` told the requester a run "may have been cut off,
+check your account" when it was only queued behind others (`run_queued_at` set,
+`run_started_at` null); it now says the run hasn't started and nothing has changed (admins see
+"waiting to start"). `alert_stuck_runs` and `_notify_finished` share `_notify_users()` (in-app
+rows committed together, then a push per recipient) instead of two copies of that block.
 
 2026-12-14 scheduled review: **deleting an ARN-keyed resource now removes it from the inventory.**
 The sync stores ARNs for Lambda, DynamoDB, SQS and ElastiCache, but their delete tools take a
