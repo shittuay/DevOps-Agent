@@ -4407,3 +4407,27 @@ for more types, so it widened this.
 type the sync stores; only those purge. Every other destructive tool is recorded under its full
 slug (`s3_object`, `rds_snapshot`), which never matches an inventory row. Replaces
 `_TWO_WORD_RESOURCE_TYPES`. Guard: `tests/test_review_2026_12_13.py`.
+
+## 2026-12-15: Approval worker started queued actions while stopping
+
+**Found by:** scheduled code review of #373 (approved actions run in a worker service).
+
+**Symptom (by inspection, reproduced in a test):** `services/approval_worker.Worker.serve()` ends
+with `ThreadPoolExecutor.shutdown(wait=True)`. Python's default (`cancel_futures=False`) still
+runs every submitted task, so when more runs were queued than `MAX_PARALLEL`, a SIGTERM from a
+deploy started new cloud actions during the stop, exactly the "killed mid-run" case the worker
+exists to prevent, if they outlasted `TimeoutStopSec=330`. Separately, the 30-minute recovery
+marked a queued-but-never-started run "may or may not have made the change", sending the user to
+check their account for a change that never happened.
+
+**Fix:** `shutdown(wait=True, cancel_futures=True)`; cancelled runs keep `run_queued_at` and no
+`run_started_at`, so the restarted worker, or the web process once the heartbeat is gone, picks
+them up. `_recover_interrupted_runs()` records `NEVER_STARTED_RESULT` for those rows in one
+conditional UPDATE that also sets `run_started_at`. Guard: `tests/test_approval_worker.py`.
+
+Follow-up (same day): the 2-minute stuck alert (`alert_stuck_runs`) also told the requester a
+run "may have been cut off" while it was still queued for the worker. Rows with `run_queued_at`
+set and `run_started_at` null now get "it hasn't started yet; nothing has been changed so far".
+The in-app + push code it shared in copy with `_notify_finished` is now `_notify_users()`.
+Guard: `tests/test_stuck_approval_alert.py::test_queued_run_not_yet_started_is_not_called_cut_off`.
+

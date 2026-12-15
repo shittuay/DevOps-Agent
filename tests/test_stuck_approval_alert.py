@@ -95,3 +95,26 @@ def test_health_reports_the_running_version(client):
     data = client.get('/health').get_json()
     assert data['status'] == 'healthy'
     assert isinstance(data['version'], str) and data['version']
+
+
+def test_queued_run_not_yet_started_is_not_called_cut_off(people, pushes):
+    """2026-12-15: a run handed to the worker and waiting behind others got the "it may
+    have been cut off, check your account" alert, though nothing had run yet."""
+    from models import db
+    from services.approval_service import alert_stuck_runs
+    from src.utils.timeutils import utcnow
+    solo, admin = people['solo'], people['admin']
+    req = _approved(solo, minutes_ago=3)
+    req.run_queued_at = utcnow() - timedelta(minutes=3)
+    db.session.commit()
+
+    assert alert_stuck_runs() == 1
+
+    mine = _stuck_notes(solo.id)
+    assert len(mine) == 1
+    assert "hasn't started yet" in mine[0].body
+    assert 'Nothing has been changed' in mine[0].body
+    assert 'may have been cut off' not in mine[0].body
+    theirs = _stuck_notes(admin.id)
+    assert len(theirs) == 1 and 'waiting to start' in theirs[0].body
+    assert {tuple(p[0]) for p in _stuck_pushes(pushes)} == {(solo.id,), (admin.id,)}
