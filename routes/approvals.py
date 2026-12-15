@@ -135,6 +135,10 @@ def get_status(approval_id):
     if current_user.id != req.requester_id and not is_approver:
         return jsonify({'error': 'Access denied'}), 403
     approval_service._recover_interrupted_runs()
+    if req.status == 'approved':
+        approval_service.take_back_if_orphaned(req)
+        # Doesn't rely on the scheduler, which a host may run with DISABLE_SCHEDULER=1.
+        approval_service.alert_stuck_runs(only_id=req.id)
     data = req.to_dict()
     data['running'] = req.status == 'approved'
     if req.status == 'executed':

@@ -99,6 +99,7 @@ BACKUP_DIR=$(grep -E '^BACKUP_DIR=' "$CODE/.env" | tail -1 | cut -d= -f2- | tr -
 install -d -o "$APP_USER" -g "$APP_USER" "${BACKUP_DIR:-/backups}"
 
 install -m 644 "$HERE/devops-agent.service" /etc/systemd/system/devops-agent.service
+install -m 644 "$HERE/devops-agent-worker.service" /etc/systemd/system/devops-agent-worker.service
 install -m 644 "$HERE/devops-agent-update.service" /etc/systemd/system/devops-agent-update.service
 install -m 644 "$HERE/devops-agent-update.timer" /etc/systemd/system/devops-agent-update.timer
 install -m 755 "$HERE/update.sh" /usr/local/sbin/devops-agent-update
@@ -108,6 +109,7 @@ install -d /etc/systemd/system/devops-agent.service.d
 printf '[Service]\nEnvironment=DISABLE_SCHEDULER=1\n' > /etc/systemd/system/devops-agent.service.d/trial.conf
 systemctl daemon-reload
 systemctl enable devops-agent >/dev/null
+systemctl enable --now devops-agent-worker >/dev/null
 
 echo
 echo "Done. Next: restore the database (sudo bash restore.sh <dump>), then follow the guide."

@@ -4400,3 +4400,21 @@ id = cluster name). Pre-existing, but the 12-11 FK fix made the purge actually g
 `DevOpsAgent._PARTIAL_DELETE_TOOLS`; those still get an audit row with
 `change_details.parent_resource_id`, and skip the purge and the webhook. Guard:
 `tests/test_review_2026_12_12.py` (also pins every name in the set to a real tool).
+## 2026-12-13: Deleting one S3 object was audited as deleting the bucket
+
+**Found by:** scheduled code review (read of the 2026-12-11 audit/purge changes).
+
+**Symptom (by inspection):** `_audit_infrastructure_change` (`src/agent/core.py`) built the
+resource type from the first word of the tool name after the destructive prefix and the id from
+the first of `instance_id`/`bucket_name`/`cluster_name`/... present. `delete_s3_object(bucket_name,
+key)` therefore became type `s3`, id `<bucket>`: the bucket's `InfrastructureResource` row and its
+`CostOptimization` rows were purged (until the next sync), the `/changes` history said the bucket
+was deleted, and a `resource.deleted` webhook for the bucket went to the customer's endpoints.
+Same for the bucket policy/tags/website/lifecycle/replication deletes, `delete_rds_snapshot`
+(`rds`) and `delete_eks_node_group` (the cluster). The 2026-12-11 purge fix made the purge work
+for more types, so it widened this.
+
+**Fix:** `DevOpsAgent._INVENTORY_DELETE_TYPES` maps the slugs of whole-resource deletes to the
+type the sync stores; only those purge. Every other destructive tool is recorded under its full
+slug (`s3_object`, `rds_snapshot`), which never matches an inventory row. Replaces
+`_TWO_WORD_RESOURCE_TYPES`. Guard: `tests/test_review_2026_12_13.py`.

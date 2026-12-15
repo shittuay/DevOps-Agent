@@ -558,33 +558,139 @@ def _claim(req, decided_by, note: Optional[str], self_confirmed: bool) -> bool:
 
 def _run_approved(req, decided_by, note: Optional[str], self_confirmed: bool,
                   background: bool = False, return_raw: bool = False) -> dict:
-    """Mark a request approved, execute it, and record the outcome."""
+    """Mark a request approved, execute it, and record the outcome.
+
+    background=True (the web pages): hand the run to the worker service when it is
+    alive (services/approval_worker.py), else to a thread in this process.
+    """
     from flask import current_app
+    from models import ApprovalRequest, db
 
     if not _claim(req, decided_by, note, self_confirmed):
         return {'success': False, 'error': f'Request is already {req.status}'}
 
     if not background:
+        if not _mark_started(req.id):
+            return {'success': False, 'error': 'Request is already running'}
         return _finish_run(req, decided_by, self_confirmed, return_raw=return_raw)
 
+    if worker_alive():
+        # The worker claims it within a second or two. A deploy restarts the web
+        # process, which used to kill a run in a thread here mid-way.
+        ApprovalRequest.query.filter_by(id=req.id).update(
+            {'run_queued_at': utcnow()}, synchronize_session=False)
+        db.session.commit()
+        return {'success': True, 'status': 'running', 'approval_id': req.id}
+
     app = current_app._get_current_object()
-    req_id, decided_by_id = req.id, decided_by.id
+    req_id = req.id
 
     def _worker():
-        from models import ApprovalRequest, User, db
         with app.app_context():
-            try:
-                fresh = ApprovalRequest.query.get(req_id)
-                who = User.query.get(decided_by_id)
-                if fresh is not None and who is not None and fresh.status == 'approved':
-                    _finish_run(fresh, who, self_confirmed)
-            except Exception as e:
-                logger.error(f"Background run failed for approval {req_id}: {e}", exc_info=True)
-            finally:
-                db.session.remove()
+            run_claimed(req_id)
 
     _start_background(_worker)
     return {'success': True, 'status': 'running', 'approval_id': req_id}
+
+
+def _mark_started(req_id) -> bool:
+    """approved and not yet started -> started, in one UPDATE: only one runner wins."""
+    from models import ApprovalRequest, db
+    won = ApprovalRequest.query.filter(
+        ApprovalRequest.id == req_id,
+        ApprovalRequest.status == 'approved',
+        ApprovalRequest.run_started_at.is_(None),
+    ).update({'run_started_at': utcnow()}, synchronize_session=False)
+    db.session.commit()
+    return bool(won)
+
+
+def run_claimed(req_id) -> bool:
+    """Start an approved request and record its outcome. False if someone else has it.
+
+    Used by the web thread and the worker service. A run that raises before it
+    can record anything gets an honest error instead of staying "Running".
+    """
+    from models import ApprovalRequest, User, db
+    try:
+        if not _mark_started(req_id):
+            return False
+        req = ApprovalRequest.query.get(req_id)
+        who = User.query.get(req.approver_id) if req and req.approver_id else None
+        if req is None or who is None:
+            return False
+        try:
+            _finish_run(req, who, self_confirmed=(req.approver_id == req.requester_id))
+        except Exception as e:
+            logger.error(f"Background run failed for approval {req_id}: {e}", exc_info=True)
+            db.session.rollback()
+            req = ApprovalRequest.query.get(req_id)
+            if req is not None and req.status == 'approved':
+                _record_outcome(req, {
+                    'success': False,
+                    'error': (f"The run hit an error before it could report its result ({e}). "
+                              "It may or may not have made the change; check your account "
+                              "before trying again."),
+                }, None)
+        return True
+    finally:
+        db.session.remove()
+
+
+ORPHAN_QUEUE_SECONDS = 15
+
+
+def take_back_if_orphaned(req) -> bool:
+    """A run handed to the worker that it never started, with the worker now down:
+    run it here instead. Called by the card's status poll. Safe against the worker
+    coming back at the same moment: run_claimed starts it only once."""
+    from flask import current_app
+    if (req.status != 'approved' or req.run_queued_at is None or req.run_started_at is not None
+            or utcnow() - req.run_queued_at < timedelta(seconds=ORPHAN_QUEUE_SECONDS)
+            or worker_alive()):
+        return False
+    logger.warning(f"approval {req.id}: the worker never started it; running it in the web process")
+    app = current_app._get_current_object()
+    req_id = req.id
+
+    def _run():
+        with app.app_context():
+            run_claimed(req_id)
+
+    _start_background(_run)
+    return True
+
+
+def queued_run_ids() -> list:
+    """Requests handed to the worker and not yet started, oldest first."""
+    from models import ApprovalRequest
+    rows = (ApprovalRequest.query
+            .filter(ApprovalRequest.status == 'approved',
+                    ApprovalRequest.run_queued_at.isnot(None),
+                    ApprovalRequest.run_started_at.is_(None))
+            .order_by(ApprovalRequest.run_queued_at.asc())
+            .limit(10).all())
+    return [r.id for r in rows]
+
+
+# The worker service touches this file every few seconds; the web process hands runs
+# to it only while it is fresh, so with the worker stopped or not installed, approved
+# runs still go to a thread here as before.
+WORKER_HEARTBEAT_SECONDS = 10
+
+
+def worker_heartbeat_path() -> str:
+    return os.environ.get('APPROVAL_WORKER_HEARTBEAT') or os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        'instance', 'approval-worker.heartbeat')
+
+
+def worker_alive() -> bool:
+    import time
+    try:
+        return time.time() - os.path.getmtime(worker_heartbeat_path()) < WORKER_HEARTBEAT_SECONDS
+    except OSError:
+        return False
 
 
 def _record_outcome(req, result, payload) -> None:
@@ -612,6 +718,43 @@ def _record_outcome(req, result, payload) -> None:
                 raise
             logger.warning(f"Recording the result of approval {req.id} failed; retrying "
                            f"after a rollback: {e}")
+
+
+def _notify_finished(req, result, approved_by=None) -> None:
+    """Tell the requester, in the app and by phone push, that their action has run.
+
+    The in-app body is the same redacted one-line summary the chat card shows. The
+    push carries only the action and whether it worked, like notify_approval.
+    """
+    from models import AppNotification, db
+
+    ok = isinstance(result, dict) and result.get('success') is not False
+    label = (req.tool_name or 'The action').replace('_', ' ')
+    label = label[:1].upper() + label[1:]
+    title = f"{label} {'finished' if ok else 'failed'}"
+    body = summarize_result(req.tool_name, result)
+    if approved_by is not None:
+        body = f"Approved by {approved_by.username}. {body}"
+    link = f"/chat?cid={req.conversation_id}" if req.conversation_id else '/approvals/mine'
+    try:
+        db.session.add(AppNotification(
+            user_id=req.requester_id,
+            title=title[:200],
+            body=body,
+            category='success' if ok else 'warning',
+            link=link,
+        ))
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        logger.warning(f"In-app notification for approval {req.id} failed: {e}")
+    try:
+        from services.push_service import build_payload, send_async
+        send_async([req.requester_id], build_payload(
+            title, 'Tap to see the result.',
+            data={'approval_id': req.id, 'link': link}))
+    except Exception as e:  # a phone notification must never break recording the result
+        logger.warning(f"Push notification for approval {req.id} failed: {e}")
 
 
 def _finish_run(req, decided_by, self_confirmed: bool, return_raw: bool = False) -> dict:
@@ -653,20 +796,16 @@ def _finish_run(req, decided_by, self_confirmed: bool, return_raw: bool = False)
 
     returned = raw if return_raw else result
     if self_confirmed:
+        # A chat confirmation runs in the background and the card may not be on
+        # screen when it ends; before 2026-12-14 nothing said it had finished.
+        # Developer-API confirmations (no conversation) get the result in the reply.
+        if req.conversation_id:
+            _notify_finished(req, result, approved_by=None)
         return {'success': True, 'result': returned}
 
+    _notify_finished(req, result, approved_by=decided_by)
     try:
         result_summary = 'succeeded' if result.get('success') else 'failed'
-        notif = AppNotification(
-            user_id=req.requester_id,
-            title=f"Request approved: {req.tool_name}",
-            body=f"Approved by {decided_by.username}. Execution {result_summary}.",
-            category='success' if result.get('success') else 'warning',
-            link='/chat',
-        )
-        db.session.add(notif)
-        db.session.commit()
-
         requester = User.query.get(req.requester_id)
         if requester:
             from services.email_service import EmailService
@@ -971,3 +1110,90 @@ def _recover_interrupted_runs():
         req.executed_at = utcnow()
     if stuck:
         db.session.commit()
+
+
+# An approved run normally reports back within a minute (the slowest read-back,
+# a delete's two "gone" reads, is about a minute). Past this it is probably dead
+# (restart, crash, the host asleep) or hung, well before the 30-minute recovery.
+STUCK_ALERT_MINUTES = 2
+
+
+def _stuck_title(req) -> str:
+    """Unique per request, so an alert is sent once and found again without a new column."""
+    label = (req.tool_name or 'an action').replace('_', ' ')
+    return f"Still running after {STUCK_ALERT_MINUTES} min: {label} (request {req.id})"[:200]
+
+
+def alert_stuck_runs(only_id=None) -> int:
+    """Tell the requester and the platform admins about approved runs that haven't reported back.
+
+    Run by the scheduler every minute, and for one request by its card's status
+    poll (the scheduler is off on a host with DISABLE_SCHEDULER=1). Each stuck request is alerted once per
+    recipient. Before 2026-12-14 a stuck run was invisible until the requester
+    noticed the card had said "Running" for minutes, and nobody else ever knew.
+    Returns the number of newly alerted requests.
+    """
+    from models import ApprovalRequest, AppNotification, User, db
+
+    now = utcnow()
+    query = ApprovalRequest.query.filter(
+        ApprovalRequest.status == 'approved',
+        ApprovalRequest.executed_at.is_(None),
+        ApprovalRequest.decided_at <= now - timedelta(minutes=STUCK_ALERT_MINUTES),
+        ApprovalRequest.decided_at > now - timedelta(minutes=RUN_STALE_MINUTES),
+    )
+    if only_id is not None:
+        query = query.filter(ApprovalRequest.id == only_id)
+    stuck = query.all()
+    if not stuck:
+        return 0
+
+    admin_ids = [u.id for u in User.query.filter(User.role == 'admin').all()]
+    alerted = 0
+    for req in stuck:
+        title = _stuck_title(req)
+        minutes = int((now - req.decided_at).total_seconds() // 60)
+        logger.error(
+            "approval-stuck: request %s (%s) for user %s has been running %s min without "
+            "reporting back", req.id, req.tool_name, req.requester_id, minutes,
+        )
+        recipients = [req.requester_id] + [a for a in admin_ids if a != req.requester_id]
+        already = {n.user_id for n in AppNotification.query.filter(
+            AppNotification.title == title,
+            AppNotification.user_id.in_(recipients),
+        ).all()}
+        new = [uid for uid in recipients if uid not in already]
+        if not new:
+            continue
+        link = f"/chat?cid={req.conversation_id}" if req.conversation_id else '/approvals/mine'
+        for uid in new:
+            if uid == req.requester_id:
+                body = ("It may still finish, or it may have been cut off. It may or may not "
+                        "have made the change: check your account before confirming it again. "
+                        f"If nothing reports back, it is marked interrupted after "
+                        f"{RUN_STALE_MINUTES} minutes.")
+                notif_link = link
+            else:
+                body = (f"Request {req.id} ({req.tool_name}) for user {req.requester_id} has run "
+                        f"for {minutes} min without reporting back. Check the server log for "
+                        f"'approval-stuck' and 'Background run failed'.")
+                notif_link = '/approvals/history'
+            db.session.add(AppNotification(user_id=uid, title=title, body=body,
+                                           category='critical', link=notif_link))
+        try:
+            db.session.commit()
+        except Exception as e:
+            db.session.rollback()
+            logger.warning(f"Stuck-run alert for approval {req.id} failed: {e}")
+            continue
+        alerted += 1
+        try:
+            from services.push_service import build_payload, send_async
+            for uid in new:
+                send_async([uid], build_payload(
+                    title, 'Tap to see what happened.',
+                    data={'approval_id': req.id,
+                          'link': link if uid == req.requester_id else '/approvals/history'}))
+        except Exception as e:
+            logger.warning(f"Push for stuck approval {req.id} failed: {e}")
+    return alerted

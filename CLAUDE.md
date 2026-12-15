@@ -1675,6 +1675,35 @@ empty database ("no such table"). The suite takes about five minutes, so it sat 
 diagnostic scripts that hit live Stripe/AWS APIs; they are excluded from pytest
 collection (`collect_ignore` in `conftest.py`) and run directly instead.
 
+### Where approved actions run
+
+`approval_service._run_approved(background=True)` hands the run to the worker service
+(`services/approval_worker.py`, unit `deploy/home/devops-agent-worker.service`) when its
+heartbeat file is fresh (`worker_alive()`), by stamping `run_queued_at`; otherwise it runs
+on a thread in the web process as before. Either way the run starts through
+`run_claimed()`, whose single UPDATE on `run_started_at` is the only way in: a request is
+never run twice, and never re-run after a crash. The card's status poll takes back a queued
+run the worker didn't start within 15s while it is down (`take_back_if_orphaned`) and
+raises the stuck-run alert itself, so neither depends on the scheduler. The worker runs no
+scheduler (only gunicorn starts one). Browser test `tests_e2e` runs the flow both ways.
+
+### Browser tests (`tests_e2e/`)
+
+```bash
+pip install -r requirements.txt -r requirements-e2e.txt && playwright install chromium
+pytest tests_e2e              # not collected by a bare `pytest` (testpaths = tests)
+```
+
+The real app on a local port with a file SQLite database, driven by Chromium. Only the
+model (`model_router.kimi_create_with_fallback`, plus the guardrail screen) and the cloud
+(`approval_service._execute_tool`) are faked; the chat page, `/api/chat`, the safety check,
+the approval card, the background run, the saved result and the notifications are real.
+CI job `e2e` is in **All Checks Passed**, so it gates merges and the home-PC deploy.
+`test_approval_flow.py` covers ask -> card -> Confirm -> runs once -> result on the card ->
+the chat continues -> a true answer about it -> notified. Each step was a production bug
+on 2026-12-11..14 that the unit suite didn't catch. Use a high-risk tool in these tests:
+`create_ec2_instance` isn't in `safety.py`'s risk sets, so it runs without a card.
+
 ### Static analysis (SonarQube)
 
 `docker-compose.sonar.yml` + `scripts/sonar-scan.sh` run a local SonarQube
@@ -2377,6 +2406,31 @@ the instance again); the original now records `change_details.rolled_back_by` an
 is refused. Guard: `tests/test_change_execute_once.py`. Also checked the home-PC deploy scripts:
 no issues; note `ProxyFix(x_host=1, x_prefix=1)` trusts client-sent `X-Forwarded-Host`/`-Prefix`
 (neither nginx nor the tunnel sets them), which only affects the sender's own response today.
+
+2026-12-13 scheduled review: **only a whole-resource delete purges the synced inventory.**
+`_audit_infrastructure_change` took the type from the tool name's first word and the id from
+`bucket_name`/`cluster_name`/..., so `delete_s3_object` (or a bucket's policy, tags, website,
+lifecycle or replication) was recorded as deleting the bucket: its inventory row and cost
+recommendations were purged and a `resource.deleted` webhook for the bucket went to the
+customer. Same shape for `delete_rds_snapshot` (as `rds`) and `delete_eks_node_group` (the
+cluster). Now `_INVENTORY_DELETE_TYPES` (slug -> synced type) decides; any other destructive
+tool is recorded under its full slug (`s3_object`, `eks_node_group`). **A new synced resource
+type needs its delete tool's slug added there.** Guard: `tests/test_review_2026_12_13.py`.
+Noted, not changed: `/api/approvals/count` and `/status` are now `@limiter.exempt` (no limit at
+all; a generous per-route limit would fix the lockout too); `services/model_failover.chat_with_failover`
+and its Anthropic/OpenAI/Google providers have no callers (only Groq and the status helpers are
+used), and its `stream=True` path can't fail over since the generator is returned before it runs.
+2026-12-14 scheduled review: **deleting an ARN-keyed resource now removes it from the inventory.**
+The sync stores ARNs for Lambda, DynamoDB, SQS and ElastiCache, but their delete tools take a
+name, table name, queue URL or cluster id, so `_purge_synced_resource()`'s exact match never found
+them and a deleted function/table/queue/cluster stayed on the Dashboard with its recommendations.
+`DevOpsAgent._synced_rows_for()` now falls back to an ARN whose last `:`/`/` segment equals the
+tool's identifier (same user and type, and the tool's region when given). Guard:
+`tests/test_purge_by_arn.py`. Also reviewed (no change): the Claude 5.5 request path
+(`claude_request.py`; no Claude call still sends `temperature`), `_record_outcome`'s
+rollback-and-retry, the rate-limit exemption on the two approval polling endpoints, and the
+per-step sync rollbacks. Noted, not changed: `/api/approvals/<id>/status` answers 404 for a missing
+id but 403 for another user's, so request ids can be enumerated (no data leaks).
 
 2026-11-25 scheduled review: the 11-16, 11-18 and 11-19 fixes above were written in parallel
 and merged together on 11-22, which left **two refusal checks per tool** and turned main's CI
