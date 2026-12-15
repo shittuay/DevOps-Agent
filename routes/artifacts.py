@@ -26,20 +26,45 @@ def list_artifacts():
     return jsonify([a.to_dict() for a in artifacts])
 
 
+def _check_links(conversation_id, message_id):
+    """An artifact may only point at the caller's own conversation and message.
+
+    Both are foreign keys with no cascade. A row pointing at someone else's message
+    (sequential integer ids) made that user's conversation delete fail with an
+    IntegrityError, because delete_conversation only removes the caller's own artifacts.
+    """
+    from models import ChatMessage, Conversation
+    if conversation_id is not None:
+        if not isinstance(conversation_id, str) or not Conversation.query.filter_by(
+                id=conversation_id, user_id=current_user.id).first():
+            return 'Conversation not found'
+    if message_id is not None:
+        if isinstance(message_id, bool) or not isinstance(message_id, int):
+            return 'Message not found'
+        msg = ChatMessage.query.filter_by(id=message_id, user_id=current_user.id).first()
+        if not msg or (conversation_id is not None and msg.conversation_id != conversation_id):
+            return 'Message not found'
+    return None
+
+
 @artifacts_bp.route('', methods=['POST'])
 @login_required
 def create_artifact():
     """Create a new artifact."""
     from models import db, ChatArtifact
-    data = request.get_json() or {}
-    artifact_type = data.get('artifact_type', 'runbook')
-    title = data.get('title', 'Untitled')
+    data = request.get_json(silent=True) or {}
+    artifact_type = str(data.get('artifact_type') or 'runbook')[:30]
+    title = str(data.get('title') or 'Untitled')[:200]
     content = data.get('content', '')
     conversation_id = data.get('conversation_id')
     message_id = data.get('message_id')
 
-    if not content:
+    if not content or not isinstance(content, str):
         return jsonify({'error': 'content is required'}), 400
+
+    error = _check_links(conversation_id, message_id)
+    if error:
+        return jsonify({'error': error}), 404
 
     artifact = ChatArtifact(
         user_id=current_user.id,
@@ -76,9 +101,11 @@ def update_artifact(artifact_id):
     if not existing:
         return jsonify({'error': 'Artifact not found'}), 404
 
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     content = data.get('content', existing.content)
-    title = data.get('title', existing.title)
+    if not isinstance(content, str) or not content:
+        return jsonify({'error': 'content must be non-empty text'}), 400
+    title = str(data.get('title') or existing.title)[:200]
 
     # Mark old version as not latest
     existing.is_latest = False
