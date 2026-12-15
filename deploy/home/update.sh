@@ -56,6 +56,11 @@ fi
 deploy() {
   as_app git reset -q --hard "$1" || return 1
   as_app "$CODE/venv/bin/pip" install -q -r requirements.txt || return 1
+  # The worker first: it finishes the actions it is running before it stops, and
+  # while it is down the web process runs new ones itself.
+  if systemctl is-enabled --quiet devops-agent-worker 2>/dev/null; then
+    systemctl restart devops-agent-worker || return 1
+  fi
   systemctl restart devops-agent || return 1
 }
 

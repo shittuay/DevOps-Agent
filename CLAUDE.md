@@ -1675,6 +1675,18 @@ empty database ("no such table"). The suite takes about five minutes, so it sat 
 diagnostic scripts that hit live Stripe/AWS APIs; they are excluded from pytest
 collection (`collect_ignore` in `conftest.py`) and run directly instead.
 
+### Where approved actions run
+
+`approval_service._run_approved(background=True)` hands the run to the worker service
+(`services/approval_worker.py`, unit `deploy/home/devops-agent-worker.service`) when its
+heartbeat file is fresh (`worker_alive()`), by stamping `run_queued_at`; otherwise it runs
+on a thread in the web process as before. Either way the run starts through
+`run_claimed()`, whose single UPDATE on `run_started_at` is the only way in: a request is
+never run twice, and never re-run after a crash. The card's status poll takes back a queued
+run the worker didn't start within 15s while it is down (`take_back_if_orphaned`) and
+raises the stuck-run alert itself, so neither depends on the scheduler. The worker runs no
+scheduler (only gunicorn starts one). Browser test `tests_e2e` runs the flow both ways.
+
 ### Browser tests (`tests_e2e/`)
 
 ```bash
