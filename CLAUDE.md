@@ -2403,6 +2403,20 @@ Noted, not changed: `/api/approvals/count` and `/status` are now `@limiter.exemp
 all; a generous per-route limit would fix the lockout too); `services/model_failover.chat_with_failover`
 and its Anthropic/OpenAI/Google providers have no callers (only Groq and the status helpers are
 used), and its `stream=True` path can't fail over since the generator is returned before it runs.
+2026-12-15 scheduled review (the approval worker, #373): **a stopping worker no longer starts
+queued runs, and a run that never started says so.** `Worker.serve()` ended with
+`pool.shutdown(wait=True)`, which still runs work submitted but not started; with more than
+`MAX_PARALLEL` (4) runs queued, a deploy's SIGTERM started new actions that systemd's
+`TimeoutStopSec` could cut off mid-way. It now passes `cancel_futures=True`; those rows stay queued
+in the database and the next worker (or the web process, via `take_back_if_orphaned`) runs them.
+`_recover_interrupted_runs()` told the requester "it may or may not have made the change" for a
+row the worker never started (`run_queued_at` set, `run_started_at` null), though nothing ran; it
+now records `NEVER_STARTED_RESULT` with one conditional UPDATE that also stamps `run_started_at`,
+so a worker can't start it at the same moment. Guard: `tests/test_approval_worker.py`.
+Noted, not changed: `alert_stuck_runs` and `_notify_finished` each build their own
+AppNotification + push block (a shared helper would do); a queued run waiting behind four long
+ones gets the "may have been cut off" stuck alert after 2 minutes though it hasn't started.
+
 2026-12-14 scheduled review: **deleting an ARN-keyed resource now removes it from the inventory.**
 The sync stores ARNs for Lambda, DynamoDB, SQS and ElastiCache, but their delete tools take a
 name, table name, queue URL or cluster id, so `_purge_synced_resource()`'s exact match never found

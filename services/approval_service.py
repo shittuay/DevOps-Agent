@@ -418,6 +418,13 @@ def get_pending_for_requester(user_id: int) -> list:
 # e.g. by a deploy restart. Tool calls are bounded far below this.
 RUN_STALE_MINUTES = 30
 
+NEVER_STARTED_RESULT = {
+    'success': False,
+    'interrupted': True,
+    'error': ('The run never started (the service that runs approved actions did not '
+              'pick it up), so nothing was changed. Ask again to run it.'),
+}
+
 INTERRUPTED_RESULT = {
     'success': False,
     'interrupted': True,
@@ -1099,6 +1106,25 @@ def _recover_interrupted_runs():
     from models import ApprovalRequest, db
 
     cutoff = utcnow() - timedelta(minutes=RUN_STALE_MINUTES)
+    # Handed to the worker and never started: nothing ran, so say so instead of
+    # "may or may not have made the change". One conditional UPDATE that also
+    # stamps run_started_at, so a worker can't start it at the same moment.
+    now = utcnow()
+    never_started = ApprovalRequest.query.filter(
+        ApprovalRequest.status == 'approved',
+        ApprovalRequest.executed_at.is_(None),
+        ApprovalRequest.decided_at <= cutoff,
+        ApprovalRequest.run_queued_at.isnot(None),
+        ApprovalRequest.run_started_at.is_(None),
+    ).update({
+        'status': 'executed',
+        'execution_result': dict(NEVER_STARTED_RESULT),
+        'executed_at': now,
+        'run_started_at': now,
+    }, synchronize_session=False)
+    if never_started:
+        db.session.commit()
+
     stuck = ApprovalRequest.query.filter(
         ApprovalRequest.status == 'approved',
         ApprovalRequest.executed_at.is_(None),

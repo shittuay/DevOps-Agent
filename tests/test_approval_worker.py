@@ -19,7 +19,7 @@ class _Inline:
     def submit(self, fn, *args):
         fn(*args)
 
-    def shutdown(self, wait=True):
+    def shutdown(self, wait=True, cancel_futures=False):
         pass
 
 
@@ -190,3 +190,66 @@ def test_a_queued_run_the_worker_never_started_is_taken_back(app, people, heartb
     db.session.expire_all()
     assert ApprovalRequest.query.get(req.id).status == 'executed'
     assert runs['done'] == [req.id]
+
+
+def test_stopping_does_not_start_queued_runs(app, heartbeat):
+    """2026-12-15 review: ThreadPoolExecutor.shutdown(wait=True) still runs work that
+    was submitted but not started, so a SIGTERM with more than MAX_PARALLEL runs queued
+    started new actions during the stop, which systemd's timeout could cut off."""
+    import threading
+    from services.approval_worker import Worker
+    started, release = [], threading.Event()
+    w = Worker(app, max_parallel=1)
+
+    def fake_run(req_id):
+        started.append(req_id)
+        release.wait(5)
+
+    w._run = fake_run
+    w.pool.submit(w._run, 1)
+    w.pool.submit(w._run, 2)  # waits behind 1
+    for _ in range(100):
+        if started:
+            break
+        time.sleep(0.01)
+    w.stop()
+    threading.Timer(0.2, release.set).start()
+    w.serve()
+    assert started == [1], 'a run not yet started when the worker stops must stay queued'
+
+
+def test_a_queued_run_that_never_started_is_reported_as_not_run(app, people, runs):
+    """2026-12-15 review: the 30-minute recovery said "may or may not have made the
+    change" for a run the worker never started, though nothing ran; and the worker
+    must not start it afterwards."""
+    from datetime import timedelta
+    from models import ApprovalRequest, db
+    from services import approval_service
+    from services.approval_service import utcnow
+    from services.approval_service import create_request
+    started = _request_for(people['solo'])
+    queued = create_request(  # a different call: identical ones are deduplicated
+        tool_name='terminate_ec2_instance', tool_input={'instance_id': 'i-0neverstarted'},
+        risk_level='high', risk_reason='terminate i-0neverstarted',
+        requester_id=people['solo'].id)
+    assert queued.id != started.id
+    for req in (started, queued):
+        approval_service._claim(req, people['solo'], None, self_confirmed=True)
+    old = utcnow() - timedelta(minutes=approval_service.RUN_STALE_MINUTES + 1)
+    ApprovalRequest.query.filter_by(id=queued.id).update(
+        {'decided_at': old, 'run_queued_at': old}, synchronize_session=False)
+    ApprovalRequest.query.filter_by(id=started.id).update(
+        {'decided_at': old, 'run_queued_at': old, 'run_started_at': old},
+        synchronize_session=False)
+    db.session.commit()
+
+    approval_service._recover_interrupted_runs()
+    db.session.expire_all()
+
+    q = ApprovalRequest.query.get(queued.id)
+    assert q.status == 'executed'
+    assert 'nothing was changed' in q.execution_result['error']
+    s = ApprovalRequest.query.get(started.id)
+    assert 'may or may not have made the change' in s.execution_result['error']
+    assert _run_in_own_context(app, queued.id) is False
+    assert runs['done'] == []

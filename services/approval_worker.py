@@ -97,7 +97,12 @@ class Worker:
         except OSError:
             pass
         logger.info("stopping: waiting for %d running action(s)", len(self.in_flight))
-        self.pool.shutdown(wait=True)
+        # cancel_futures: runs submitted but not yet started (more queued than
+        # MAX_PARALLEL) must not start after SIGTERM, where systemd's stop timeout
+        # could cut them off mid-way. They stay queued in the database (no
+        # run_started_at), and the web process takes them back once the heartbeat
+        # is gone (take_back_if_orphaned).
+        self.pool.shutdown(wait=True, cancel_futures=True)
         logger.info("stopped")
 
     def stop(self, *_args) -> None:
