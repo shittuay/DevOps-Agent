@@ -4301,3 +4301,152 @@ restarted. Fix: pins back to 12.3.0 / 2.8.0 and the check back to 3.10. Lesson: 
 equal the server's Python is only a guard if it is moved *after* the server, never in the same PR
 as the bump. The upgrade itself is blocked on disk space (1.4 GB free; it needs the 1.4 GB old venv
 plus 700 MB).
+
+## 2026-12-06: SAML logins rejected by the CSRF hook; assertions replayable
+
+**Symptom (found by scheduled review, reproduced with CSRF on):** `POST /auth/sso/acs` with any
+`SAMLResponse` returned 303 to `/` with "Your session expired". The IdP's form POST carries no
+`csrf_token`, and `_enforce_csrf_on_form_submissions()` (added 2026-09-19) checks every
+form-encoded POST not explicitly exempt. Every SAML SSO login failed from then on. The suite
+missed it because `tests/conftest.py` sets `WTF_CSRF_ENABLED=False`.
+
+**Second issue:** nothing recorded used assertions, so a captured `SAMLResponse` (browser history,
+proxy or access logs) signed in again until `NotOnOrAfter`, and an assertion without one never
+expired.
+
+**Fix:** `csrf.exempt(saml_acs)` in `app.py`; `saml_service.claim_assertion()` inserts
+`SamlAssertionUse(organization_id, assertion_id)` under a unique constraint before provisioning,
+refusing duplicates and assertions with no ID or expiry. The admin dry-run (`test` RelayState)
+does not claim. Guard: `tests/test_saml_acs_route.py`.
+
+**Lesson:** any endpoint that receives a cross-site form POST from a third party (IdP, payment
+provider) must be csrf-exempt by view and tested with CSRF enabled.
+## 2026-12-11 scheduled review: change requests could run twice and roll back repeatedly
+
+`routes/changes.py`:
+- **Double execution.** `execute_change` read the row, committed `rollback_data`, then ran the
+  change. A second POST (double click, or the browser retrying after Cloudflare's ~100s cut-off
+  on a slow RDS/EC2 resize) still saw `approved` and ran it again. Fix: `_locked_change_or_404()`
+  takes a row lock and the first commit happens after the change has run, so the second request
+  waits and then gets "must be approved before execution (current: executed)".
+- **Fabricated success.** The `already_gone` branch treated any error containing "not found" /
+  "notfound" as "resource already deleted" and marked the change `executed`, purging it from the
+  sync list, for every action type. A stop, start or resize that failed with
+  `InvalidInstanceID.NotFound` was reported done. Now only for `_DELETE_ACTIONS`.
+- **Repeated rollback.** The original change stayed `executed` with its rollback data, so
+  Rollback could be pressed again and again (each resize rollback stops and restarts the
+  instance). The original now stores `change_details.rolled_back_by`; a second rollback is 400.
+Guard: `tests/test_change_execute_once.py`.
+## 2026-12-11: Claude models 4.6 -> 5.5, anthropic SDK 0.72.0 -> 2.20.0
+
+Professional now runs `claude-sonnet-5-5`, Business `claude-opus-5-5` (were 4.6). The SDK jump
+crosses two majors: 1.x moved the HTTP layer to `httpx2` and dropped the sampling arguments; 2.x
+switches the API version to `2026-10-21` (sampling parameters are a 400 on every model) and sends
+the key as `Authorization: Bearer` instead of `X-Api-Key`. Nothing in this app sits between it and
+`api.anthropic.com`, so the header change needs no work; a proxy that reads `X-Api-Key` would.
+
+What had to change, and why:
+- `core.py` sent `temperature: 0.7` on every Claude request. Both 5.5 models and the new API
+  version reject it, so it is gone; request building moved into `src/agent/claude_request.py`.
+- The 5.5 models always think, and thinking counts toward `max_tokens`, so the 4096 limit would
+  have truncated replies. Thinking models now get at least 32000 (both call sites stream).
+- `services/model_failover.py`'s Claude provider read `response.content[0].text`, which is a
+  thinking block on these models (and missing on a refusal); it now joins the text blocks. Its
+  default `claude-sonnet-4-20250514` was retired 2026-06-15, as was the `config_manager` default;
+  both are now `claude-sonnet-5-5`. `config/config.yaml`'s `claude-opus-4-5-20251101` (retires
+  2027-01-22) is now `claude-opus-5-5`.
+- Kept on Haiku 4.5 by owner decision: the guardrail pre-screen (needs forced `tool_choice`, a
+  400 on the 5.5 models), learning summaries, the provider health check and the Starter override.
+  The Starter override loses its `temperature: 0.7` (default 1.0 now), because the new API version
+  rejects it on every model.
+- `services/status_service.py`'s raw `/v1/models` probe still sends `anthropic-version:
+  2023-06-01`; the Models endpoint is unchanged on `2026-10-21`, so it was left alone.
+
+Pre-existing, unrelated failures on Windows: `test_initialize_agent_populates_config` (needs
+`ANTHROPIC_API_KEY`), `test_shell_scripts_parse` and `test_shared_setup_script_is_valid_shell`
+(`bash -n`). They fail the same way on `main` with the old SDK.
+
+## 2026-12-11: Approved EC2 terminate ran, but the approval never finished (owner had to confirm twice)
+
+The owner asked chat to terminate `i-09af962714b13f9bc` and confirmed. The instance **was**
+terminated (`mutation-pair ... reads=['gone','gone']`), but approval 29 never reached `executed`,
+so chat never got the result and asked again. A second confirm (approval 30) did the same.
+
+Cause, from `logs/agent.log`:
+1. `_audit_infrastructure_change` deleted the instance's `InfrastructureResource` row while a
+   `CostOptimization` row still referenced it: `ForeignKeyViolation
+   cost_optimizations_resource_id_fkey`. `SecurityFinding` and `Alert` have the same foreign key.
+2. Its `except` logged a warning **without rolling back**, so the shared session stayed in a failed
+   Postgres transaction.
+3. `approval_service._finish_run`'s next `commit()` raised `InFailedSqlTransaction`, and the
+   worker logged "Background run failed for approval 29". The row stayed `approved`.
+
+Fix: `DevOpsAgent._purge_synced_resource()` drops the resource's cost recommendations and clears
+`resource_id` on its findings and alerts before deleting the row, and the audit's `except` now
+calls `db.session.rollback()`. **Any helper that swallows a DB exception must roll back**, or it
+breaks the next commit made by whichever caller shares the session.
+
+Also fixed: `/api/approvals/count` (every page, every 30s) and `/api/approvals/<id>/status` (the
+chat card, every 4s) fell under the limiter's default `100 per hour` / `500 per day` per IP and
+went 429 for hours, so the badge and the card stopped updating. Both are `@limiter.exempt`.
+
+Guard: `tests/test_terminate_audit_fk.py`. SQLite doesn't enforce the foreign key, so the rollback
+test checks that the half-built audit row doesn't ride along on the caller's next commit.
+Approvals 29 and 30 were left at `approved` in the production database; they're harmless, but
+can be set to `executed` by hand.
+
+## 2026-12-11: EC2 workflows removed after the instance was terminated
+
+The site has run on the home PC since 2026-12-08 and the EC2 instance was terminated on
+2026-12-11. Five workflows and one CI job still targeted it over SSM and could only fail:
+`ci.yml`'s `deploy` job (already skipped by `DEPLOY_TARGET=home`), `deploy.yml`,
+`check-errors.yml`, `mcp-diagnose.yml`, `run-migration.yml` and `server-python.yml`. All were
+deleted. `server-python-check` stays: the home PC's venv is also Python 3.10.12, and
+`status-check` ("All Checks Passed", which the home updater waits for) is unchanged.
+`tests/test_home_deploy.py::test_ci_no_longer_deploys_to_ec2` fails if any comes back.
+Optional cleanup outside the repo: the `EC2_INSTANCE_ID`/`EC2_SSH_KEY` secrets, the
+`AWS_DEPLOY_ROLE_ARN`/`AWS_REGION`/`DEPLOY_TARGET` variables, and the AWS role
+`github-actions-deploy`.
+
+## 2026-12-13: Deleting one S3 object was audited as deleting the bucket
+
+**Found by:** scheduled code review (read of the 2026-12-11 audit/purge changes).
+
+**Symptom (by inspection):** `_audit_infrastructure_change` (`src/agent/core.py`) built the
+resource type from the first word of the tool name after the destructive prefix and the id from
+the first of `instance_id`/`bucket_name`/`cluster_name`/... present. `delete_s3_object(bucket_name,
+key)` therefore became type `s3`, id `<bucket>`: the bucket's `InfrastructureResource` row and its
+`CostOptimization` rows were purged (until the next sync), the `/changes` history said the bucket
+was deleted, and a `resource.deleted` webhook for the bucket went to the customer's endpoints.
+Same for the bucket policy/tags/website/lifecycle/replication deletes, `delete_rds_snapshot`
+(`rds`) and `delete_eks_node_group` (the cluster). The 2026-12-11 purge fix made the purge work
+for more types, so it widened this.
+
+**Fix:** `DevOpsAgent._INVENTORY_DELETE_TYPES` maps the slugs of whole-resource deletes to the
+type the sync stores; only those purge. Every other destructive tool is recorded under its full
+slug (`s3_object`, `rds_snapshot`), which never matches an inventory row. Replaces
+`_TWO_WORD_RESOURCE_TYPES`. Guard: `tests/test_review_2026_12_13.py`.
+
+## 2026-12-15: Approval worker started queued actions while stopping
+
+**Found by:** scheduled code review of #373 (approved actions run in a worker service).
+
+**Symptom (by inspection, reproduced in a test):** `services/approval_worker.Worker.serve()` ends
+with `ThreadPoolExecutor.shutdown(wait=True)`. Python's default (`cancel_futures=False`) still
+runs every submitted task, so when more runs were queued than `MAX_PARALLEL`, a SIGTERM from a
+deploy started new cloud actions during the stop, exactly the "killed mid-run" case the worker
+exists to prevent, if they outlasted `TimeoutStopSec=330`. Separately, the 30-minute recovery
+marked a queued-but-never-started run "may or may not have made the change", sending the user to
+check their account for a change that never happened.
+
+**Fix:** `shutdown(wait=True, cancel_futures=True)`; cancelled runs keep `run_queued_at` and no
+`run_started_at`, so the restarted worker, or the web process once the heartbeat is gone, picks
+them up. `_recover_interrupted_runs()` records `NEVER_STARTED_RESULT` for those rows in one
+conditional UPDATE that also sets `run_started_at`. Guard: `tests/test_approval_worker.py`.
+
+Follow-up (same day): the 2-minute stuck alert (`alert_stuck_runs`) also told the requester a
+run "may have been cut off" while it was still queued for the worker. Rows with `run_queued_at`
+set and `run_started_at` null now get "it hasn't started yet; nothing has been changed so far".
+The in-app + push code it shared in copy with `_notify_finished` is now `_notify_users()`.
+Guard: `tests/test_stuck_approval_alert.py::test_queued_run_not_yet_started_is_not_called_cut_off`.
+

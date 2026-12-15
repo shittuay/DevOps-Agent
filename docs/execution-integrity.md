@@ -330,8 +330,8 @@ also gained a one-line `user_data`-first nudge.
   worker. Separate subsystem; the synchronous IaC fallback covers the common
   "the create failed, do it another way now" case.
 - RDS / IAM / networking-graph (VPC + subnets + route tables) templates.
-- Wiring `check-errors.yml` to surface `destructive-audit-alert` rows (only
-  the log line is emitted today).
+- Surfacing `destructive-audit-alert` rows in a report (only the log line is
+  emitted today; the `check-errors.yml` workflow meant for it was removed with EC2).
 
 ## Deferred — decisions recorded
 

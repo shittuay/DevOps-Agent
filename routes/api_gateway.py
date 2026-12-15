@@ -678,6 +678,8 @@ def api_agent_stream():
     prefs = UserPreferences.query.filter_by(user_id=user_id).first()
     prefs_provider = getattr(prefs, 'preferred_model_provider', None) if prefs else None
     model_config = resolve_model_with_preference(tier_name, prefs_provider)
+    from services.agent_preferences import agent_preferences
+    preferences_context, sandbox_active = agent_preferences(prefs)
 
     def generate():
         from services.secret_detector import redact_secrets, StreamingRedactor
@@ -690,6 +692,8 @@ def api_agent_stream():
                 user_id=user_id,
                 provider=model_config.provider if model_config.provider == 'kimi' else None,
                 model_override=model_config.model,
+                user_preferences_context=preferences_context,
+                sandbox_mode=sandbox_active,
             ):
                 if isinstance(chunk, dict):
                     if chunk.get('type') == 'tool_use':
@@ -852,6 +856,8 @@ def api_agent():
 
     model_config = resolve_model_with_preference(tier_name, prefs_provider)
     provider = model_config.provider
+    from services.agent_preferences import agent_preferences
+    preferences_context, sandbox_active = agent_preferences(prefs)
 
     try:
         response_text = agent_instance.process_message_isolated(
@@ -860,6 +866,8 @@ def api_agent():
             user_id=user_id,
             provider=provider if provider == 'kimi' else None,
             model_override=model_config.model,
+            user_preferences_context=preferences_context,
+            sandbox_mode=sandbox_active,
         )
         from services.secret_detector import redact_secrets
         response_text = redact_secrets(response_text)

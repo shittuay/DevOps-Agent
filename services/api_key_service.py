@@ -285,10 +285,80 @@ def key_allows(api_key, capability: str) -> bool:
     return capability in key_grants(api_key)
 
 
+MAX_ALLOWED_IPS = 50
+MAX_RATE_LIMIT = 100000
+
+
+def _allow_list_entries(allowed) -> List[str]:
+    """The stored allow-list as a list of strings.
+
+    `allowed_ips` is a JSON column, so a key created through the API could hold
+    a plain string. `ip in "11.22.33.44"` is a substring test, which let
+    1.22.33.4 through; a string is one entry (or comma-separated entries).
+    """
+    if isinstance(allowed, str):
+        return [part.strip() for part in allowed.split(',') if part.strip()]
+    if isinstance(allowed, (list, tuple, set)):
+        return [str(item).strip() for item in allowed if str(item).strip()]
+    return [str(allowed)] if allowed else []
+
+
+def normalize_allowed_ips(value) -> List[str]:
+    """Validate an allow-list from a request: IP addresses or CIDR networks.
+
+    Raises ValueError with a message safe to show the caller.
+    """
+    import ipaddress
+    if value is None:
+        return []
+    entries = _allow_list_entries(value)
+    if len(entries) > MAX_ALLOWED_IPS:
+        raise ValueError(f'At most {MAX_ALLOWED_IPS} allowed_ips entries')
+    out = []
+    for entry in entries:
+        try:
+            out.append(str(ipaddress.ip_network(entry, strict=False)))
+        except ValueError:
+            raise ValueError(f'Not an IP address or network: {entry[:60]}')
+    return out
+
+
+def normalize_rate_limit(value) -> int:
+    """Requests per day, same bounds as the Settings form (1..100000)."""
+    if isinstance(value, bool):
+        raise ValueError('rate_limit must be a whole number')
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise ValueError('rate_limit must be a whole number')
+    if number != value and not isinstance(value, str):
+        raise ValueError('rate_limit must be a whole number')
+    return max(1, min(number, MAX_RATE_LIMIT))
+
+
 def key_ip_allowed(api_key, ip_address) -> bool:
-    """An allow-list, when set, must contain the caller's address."""
-    allowed = getattr(api_key, 'allowed_ips', None) or []
-    return not allowed or (bool(ip_address) and ip_address in allowed)
+    """An allow-list, when set, must contain the caller's address.
+
+    Entries are compared as addresses or networks, never as substrings. A
+    non-empty list with no usable entry refuses everyone (fails closed).
+    """
+    import ipaddress
+    entries = _allow_list_entries(getattr(api_key, 'allowed_ips', None))
+    if not entries:
+        return True
+    if not ip_address:
+        return False
+    try:
+        caller = ipaddress.ip_address(str(ip_address).strip())
+    except ValueError:
+        return False
+    for entry in entries:
+        try:
+            if caller in ipaddress.ip_network(entry, strict=False):
+                return True
+        except (ValueError, TypeError):
+            continue
+    return False
 
 
 def init_api_key_service(app):
