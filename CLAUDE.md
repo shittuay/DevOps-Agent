@@ -1675,6 +1675,23 @@ empty database ("no such table"). The suite takes about five minutes, so it sat 
 diagnostic scripts that hit live Stripe/AWS APIs; they are excluded from pytest
 collection (`collect_ignore` in `conftest.py`) and run directly instead.
 
+### Browser tests (`tests_e2e/`)
+
+```bash
+pip install -r requirements.txt -r requirements-e2e.txt && playwright install chromium
+pytest tests_e2e              # not collected by a bare `pytest` (testpaths = tests)
+```
+
+The real app on a local port with a file SQLite database, driven by Chromium. Only the
+model (`model_router.kimi_create_with_fallback`, plus the guardrail screen) and the cloud
+(`approval_service._execute_tool`) are faked; the chat page, `/api/chat`, the safety check,
+the approval card, the background run, the saved result and the notifications are real.
+CI job `e2e` is in **All Checks Passed**, so it gates merges and the home-PC deploy.
+`test_approval_flow.py` covers ask -> card -> Confirm -> runs once -> result on the card ->
+the chat continues -> a true answer about it -> notified. Each step was a production bug
+on 2026-12-11..14 that the unit suite didn't catch. Use a high-risk tool in these tests:
+`create_ec2_instance` isn't in `safety.py`'s risk sets, so it runs without a card.
+
 ### Static analysis (SonarQube)
 
 `docker-compose.sonar.yml` + `scripts/sonar-scan.sh` run a local SonarQube
