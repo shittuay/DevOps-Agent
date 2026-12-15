@@ -1019,9 +1019,6 @@ class DevOpsAgent:
         self._tool_event_callback = callback
 
     _DESTRUCTIVE_PREFIXES = ('delete_', 'terminate_', 'destroy_', 'remove_', 'drop_', 'purge_')
-    # resource_type values services/infrastructure_sync.py stores that contain '_'.
-    _TWO_WORD_RESOURCE_TYPES = ('load_balancer', 'security_group', 'cloudwatch_alarm',
-                                'elastic_ip', 'api_gateway')
     # Deletes of a part of a resource, named by the parent's id (bucket_name,
     # cluster_name). They are audited, but the parent still exists: it must not
     # leave the synced inventory or be announced as resource.deleted.
@@ -1231,8 +1228,6 @@ class DevOpsAgent:
             if is_partial:
                 change_details['parent_resource_id'] = resource_id
             if resource_id and is_destructive and not is_partial:
-                self._purge_synced_resource(user_id, resource_type, resource_id)
-            if resource_id and is_destructive:
                 self._purge_synced_resource(user_id, resource_type, resource_id,
                                             region=tool_input.get('region'))
 
