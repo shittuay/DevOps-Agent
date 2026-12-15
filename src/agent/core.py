@@ -513,12 +513,53 @@ def _unverified_followup_claim(
     return _fabricated_action_claim(earlier, response_text, executed_tools, sandbox_mode)
 
 
+# approval_service._result_message saves an approved run's outcome to the chat as
+# "**Confirmed by you.** <summary>" or "**Approval granted** by <name>. <summary>",
+# then "Details (<tool_name>):". A failed or cut-off run's summary says so.
+_APPROVAL_RESULT_RE = re.compile(
+    r'^\*\*(?:Confirmed by you\.|Approval granted)\*\*(?P<head>[^\n]*)'
+    r'[\s\S]*?\nDetails \((?P<tool>[a-z0-9_]+)\):',
+    re.MULTILINE,
+)
+
+
+def _approved_tools_in_history(messages: list) -> list:
+    """Tools that ran successfully through an approval earlier in this conversation.
+
+    Those runs happen outside any reply, so _last_tools_used never sees them. Without
+    this, asking "did you create the instance?" after confirming a create replaced the
+    agent's correct "yes" with "nothing was created" (2026-12-14).
+    """
+    tools = []
+    for msg in messages or []:
+        if msg.get('role') != 'assistant':
+            continue
+        content = msg.get('content', '') or ''
+        if isinstance(content, list):
+            content = '\n'.join(b.get('text', '') for b in content
+                                if isinstance(b, dict) and b.get('type') == 'text')
+        if not isinstance(content, str):
+            continue
+        for match in _APPROVAL_RESULT_RE.finditer(content):
+            head = match.group('head')
+            if ' failed: ' in head or 'cut off' in head:
+                continue
+            tools.append(match.group('tool'))
+    return tools
+
+
+def _substantiating_tools(messages: list, executed_tools: list) -> list:
+    """Tools run this turn plus those run through an approval earlier in the conversation."""
+    return list(executed_tools or []) + _approved_tools_in_history(messages)
+
+
 def _action_claim_verdict(messages: list, response_text: str, executed_tools: list,
                           sandbox_mode: bool = False) -> str:
     """'replace', 'note' or '' for a finished reply on the Claude paths.
 
     The Kimi paths call the two checks inline; Claude had neither until 2026-10-19.
     """
+    executed_tools = _substantiating_tools(messages, executed_tools)
     current = _latest_user_text(messages)
     claimed = _fabricated_action_claim(current, response_text, executed_tools, sandbox_mode)
     if claimed:
@@ -1175,7 +1216,8 @@ class DevOpsAgent:
             # Also purge from the sync list (delete only — a create doesn't
             # remove anything from the user's synced inventory).
             if resource_id and is_destructive:
-                self._purge_synced_resource(user_id, resource_type, resource_id)
+                self._purge_synced_resource(user_id, resource_type, resource_id,
+                                            region=tool_input.get('region'))
 
             db.session.commit()
             self.logger.info(f"Audit log created for chat {action_type}: {tool_name} / {resource_id}")
@@ -1202,7 +1244,33 @@ class DevOpsAgent:
             self.logger.warning(f"Failed to create audit log for {tool_name}: {e}")
 
     @staticmethod
-    def _purge_synced_resource(user_id, resource_type, resource_id) -> None:
+    def _synced_rows_for(user_id, resource_type, resource_id, region=None) -> list:
+        """Inventory rows a delete tool's identifier refers to.
+
+        The sync stores ARNs for Lambda, DynamoDB, SQS and ElastiCache, while their
+        delete tools take a name, table name, queue URL or cluster id, so an exact
+        match never found them and the deleted resource stayed on the Dashboard.
+        Without an exact match, an ARN whose last ':'/'/' segment is the tool's name
+        matches (in the tool's region when it gave one).
+        """
+        from models import InfrastructureResource
+
+        exact = InfrastructureResource.query.filter_by(
+            user_id=user_id, resource_type=resource_type, resource_id=resource_id).all()
+        if exact:
+            return exact
+        short = str(resource_id).rstrip('/').rsplit('/', 1)[-1]
+        if not short:
+            return []
+        rows = InfrastructureResource.query.filter_by(
+            user_id=user_id, resource_type=resource_type).all()
+        return [r for r in rows
+                if (r.resource_id or '').startswith('arn:')
+                and re.split(r'[:/]', r.resource_id)[-1] == short
+                and (not region or not r.region or r.region == region)]
+
+    @staticmethod
+    def _purge_synced_resource(user_id, resource_type, resource_id, region=None) -> None:
         """Remove a deleted resource from the synced inventory.
 
         Cost recommendations, security findings and alerts reference the row by
@@ -1212,8 +1280,8 @@ class DevOpsAgent:
         """
         from models import db, InfrastructureResource, CostOptimization, SecurityFinding, Alert
 
-        ids = [r.id for r in InfrastructureResource.query.filter_by(
-            user_id=user_id, resource_type=resource_type, resource_id=resource_id)]
+        ids = [r.id for r in DevOpsAgent._synced_rows_for(
+            user_id, resource_type, resource_id, region)]
         if not ids:
             return
         CostOptimization.query.filter(
@@ -2010,6 +2078,7 @@ class DevOpsAgent:
         trust_tool_results: bool = True,
         swarm_max_agents: int = 0,
         max_tools: Optional[int] = None,
+        conversation_id: Optional[str] = None,
     ) -> str:
         """
         Process a user message with isolated conversation context (thread-safe).
@@ -2049,6 +2118,12 @@ class DevOpsAgent:
             self.pending_download = None
             self._sandbox_mode = sandbox_mode
             self._current_user_id = user_id
+            # Approvals filed this turn are tied to it: the approved result is saved
+            # to this chat, the finish notification links to it, and the next turn
+            # sees the result. Before 2026-12-14 the /api/chat (Kimi) path never set
+            # it, so every approval filed there had no conversation. Always set,
+            # so a pooled thread never carries another request's value.
+            self._current_conversation_id = conversation_id
             self._pending_approval = None
             self._tools_override = tools_override
             self._trust_tool_results = trust_tool_results
@@ -2832,9 +2907,10 @@ class DevOpsAgent:
                 # Claiming a mutation that no tool performed is checked first and
                 # independently: unlike the severity check below, it must NOT be
                 # disarmed by unrelated tool calls or by real IDs already in history.
+                _substantiated = _substantiating_tools(messages, self._last_tools_used[executed_from:])
                 if _fabricated_action_claim(
                     _latest_user_text(messages), text,
-                    self._last_tools_used[executed_from:],
+                    _substantiated,
                     getattr(self, '_sandbox_mode', False),
                 ):
                     self.logger.warning(
@@ -2843,7 +2919,7 @@ class DevOpsAgent:
                     )
                     return _FABRICATED_ACTION_REPLACEMENT
                 if _unverified_followup_claim(
-                    messages, text, self._last_tools_used[executed_from:],
+                    messages, text, _substantiated,
                     getattr(self, '_sandbox_mode', False),
                 ):
                     self.logger.warning("Unverified follow-up action claim in Kimi response — noting")
@@ -3135,9 +3211,11 @@ class DevOpsAgent:
                 if collected_content:
                     # See the non-streaming path: an unsubstantiated mutation claim
                     # is checked first and is not disarmed by unrelated tool calls.
+                    _substantiated = _substantiating_tools(
+                        messages, self._last_tools_used[executed_from:])
                     if _fabricated_action_claim(
                         _latest_user_text(messages), collected_content,
-                        self._last_tools_used[executed_from:],
+                        _substantiated,
                         getattr(self, '_sandbox_mode', False),
                     ):
                         self.logger.warning(
@@ -3147,7 +3225,7 @@ class DevOpsAgent:
                         yield _FABRICATED_ACTION_REPLACEMENT
                         return
                     if _unverified_followup_claim(
-                        messages, collected_content, self._last_tools_used[executed_from:],
+                        messages, collected_content, _substantiated,
                         getattr(self, '_sandbox_mode', False),
                     ):
                         self.logger.warning(

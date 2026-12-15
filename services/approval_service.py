@@ -614,6 +614,43 @@ def _record_outcome(req, result, payload) -> None:
                            f"after a rollback: {e}")
 
 
+def _notify_finished(req, result, approved_by=None) -> None:
+    """Tell the requester, in the app and by phone push, that their action has run.
+
+    The in-app body is the same redacted one-line summary the chat card shows. The
+    push carries only the action and whether it worked, like notify_approval.
+    """
+    from models import AppNotification, db
+
+    ok = isinstance(result, dict) and result.get('success') is not False
+    label = (req.tool_name or 'The action').replace('_', ' ')
+    label = label[:1].upper() + label[1:]
+    title = f"{label} {'finished' if ok else 'failed'}"
+    body = summarize_result(req.tool_name, result)
+    if approved_by is not None:
+        body = f"Approved by {approved_by.username}. {body}"
+    link = f"/chat?cid={req.conversation_id}" if req.conversation_id else '/approvals/mine'
+    try:
+        db.session.add(AppNotification(
+            user_id=req.requester_id,
+            title=title[:200],
+            body=body,
+            category='success' if ok else 'warning',
+            link=link,
+        ))
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        logger.warning(f"In-app notification for approval {req.id} failed: {e}")
+    try:
+        from services.push_service import build_payload, send_async
+        send_async([req.requester_id], build_payload(
+            title, 'Tap to see the result.',
+            data={'approval_id': req.id, 'link': link}))
+    except Exception as e:  # a phone notification must never break recording the result
+        logger.warning(f"Push notification for approval {req.id} failed: {e}")
+
+
 def _finish_run(req, decided_by, self_confirmed: bool, return_raw: bool = False) -> dict:
     """Execute an already-claimed request and record the outcome.
 
@@ -653,20 +690,16 @@ def _finish_run(req, decided_by, self_confirmed: bool, return_raw: bool = False)
 
     returned = raw if return_raw else result
     if self_confirmed:
+        # A chat confirmation runs in the background and the card may not be on
+        # screen when it ends; before 2026-12-14 nothing said it had finished.
+        # Developer-API confirmations (no conversation) get the result in the reply.
+        if req.conversation_id:
+            _notify_finished(req, result, approved_by=None)
         return {'success': True, 'result': returned}
 
+    _notify_finished(req, result, approved_by=decided_by)
     try:
         result_summary = 'succeeded' if result.get('success') else 'failed'
-        notif = AppNotification(
-            user_id=req.requester_id,
-            title=f"Request approved: {req.tool_name}",
-            body=f"Approved by {decided_by.username}. Execution {result_summary}.",
-            category='success' if result.get('success') else 'warning',
-            link='/chat',
-        )
-        db.session.add(notif)
-        db.session.commit()
-
         requester = User.query.get(req.requester_id)
         if requester:
             from services.email_service import EmailService
@@ -971,3 +1004,86 @@ def _recover_interrupted_runs():
         req.executed_at = utcnow()
     if stuck:
         db.session.commit()
+
+
+# An approved run normally reports back within a minute (the slowest read-back,
+# a delete's two "gone" reads, is about a minute). Past this it is probably dead
+# (restart, crash, the host asleep) or hung, well before the 30-minute recovery.
+STUCK_ALERT_MINUTES = 2
+
+
+def _stuck_title(req) -> str:
+    """Unique per request, so an alert is sent once and found again without a new column."""
+    label = (req.tool_name or 'an action').replace('_', ' ')
+    return f"Still running after {STUCK_ALERT_MINUTES} min: {label} (request {req.id})"[:200]
+
+
+def alert_stuck_runs() -> int:
+    """Tell the requester and the platform admins about approved runs that haven't reported back.
+
+    Run by the scheduler every minute. Each stuck request is alerted once per
+    recipient. Before 2026-12-14 a stuck run was invisible until the requester
+    noticed the card had said "Running" for minutes, and nobody else ever knew.
+    Returns the number of newly alerted requests.
+    """
+    from models import ApprovalRequest, AppNotification, User, db
+
+    now = utcnow()
+    stuck = ApprovalRequest.query.filter(
+        ApprovalRequest.status == 'approved',
+        ApprovalRequest.executed_at.is_(None),
+        ApprovalRequest.decided_at <= now - timedelta(minutes=STUCK_ALERT_MINUTES),
+        ApprovalRequest.decided_at > now - timedelta(minutes=RUN_STALE_MINUTES),
+    ).all()
+    if not stuck:
+        return 0
+
+    admin_ids = [u.id for u in User.query.filter(User.role == 'admin').all()]
+    alerted = 0
+    for req in stuck:
+        title = _stuck_title(req)
+        minutes = int((now - req.decided_at).total_seconds() // 60)
+        logger.error(
+            "approval-stuck: request %s (%s) for user %s has been running %s min without "
+            "reporting back", req.id, req.tool_name, req.requester_id, minutes,
+        )
+        recipients = [req.requester_id] + [a for a in admin_ids if a != req.requester_id]
+        already = {n.user_id for n in AppNotification.query.filter(
+            AppNotification.title == title,
+            AppNotification.user_id.in_(recipients),
+        ).all()}
+        new = [uid for uid in recipients if uid not in already]
+        if not new:
+            continue
+        link = f"/chat?cid={req.conversation_id}" if req.conversation_id else '/approvals/mine'
+        for uid in new:
+            if uid == req.requester_id:
+                body = ("It may still finish, or it may have been cut off. It may or may not "
+                        "have made the change: check your account before confirming it again. "
+                        f"If nothing reports back, it is marked interrupted after "
+                        f"{RUN_STALE_MINUTES} minutes.")
+                notif_link = link
+            else:
+                body = (f"Request {req.id} ({req.tool_name}) for user {req.requester_id} has run "
+                        f"for {minutes} min without reporting back. Check the server log for "
+                        f"'approval-stuck' and 'Background run failed'.")
+                notif_link = '/approvals/history'
+            db.session.add(AppNotification(user_id=uid, title=title, body=body,
+                                           category='critical', link=notif_link))
+        try:
+            db.session.commit()
+        except Exception as e:
+            db.session.rollback()
+            logger.warning(f"Stuck-run alert for approval {req.id} failed: {e}")
+            continue
+        alerted += 1
+        try:
+            from services.push_service import build_payload, send_async
+            for uid in new:
+                send_async([uid], build_payload(
+                    title, 'Tap to see what happened.',
+                    data={'approval_id': req.id,
+                          'link': link if uid == req.requester_id else '/approvals/history'}))
+        except Exception as e:
+            logger.warning(f"Push for stuck approval {req.id} failed: {e}")
+    return alerted

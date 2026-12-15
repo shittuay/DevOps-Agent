@@ -109,6 +109,7 @@ def _scheduler_loop(app, db):
     """Main scheduler loop. Runs checks on intervals."""
     intervals = {
         'health_check':      timedelta(minutes=5),
+        'stuck_approvals':   timedelta(minutes=1),   # approved runs that never reported back
         'infra_sync':        timedelta(hours=1),
         'budget_check':      timedelta(hours=1),     # each alert at most daily
         'drip_email':        timedelta(hours=1),
@@ -146,6 +147,9 @@ def _run_task(task_name: str, app, db):
 
     if task_name == 'health_check':
         _run_health_check(app, db)
+    elif task_name == 'stuck_approvals':
+        from services.approval_service import alert_stuck_runs
+        alert_stuck_runs()
     elif task_name == 'infra_sync':
         _run_infra_sync(app, db)
     elif task_name == 'budget_check':
