@@ -1,0 +1,24 @@
+[Unit]
+Description=DevOps Agent: runs approved actions (services/approval_worker.py)
+After=network-online.target postgresql.service
+Wants=network-online.target
+Requires=postgresql.service
+
+[Service]
+User=devopsagent
+Group=devopsagent
+WorkingDirectory=/var/www/devops-agent
+Environment="PATH=/var/www/devops-agent/venv/bin:/usr/bin:/usr/local/bin:/bin"
+Environment="GIT_PYTHON_GIT_EXECUTABLE=/usr/bin/git"
+Environment="AWS_DEFAULT_REGION=us-east-1"
+EnvironmentFile=/var/www/devops-agent/.env
+ExecStart=/var/www/devops-agent/venv/bin/python -m services.approval_worker
+Restart=always
+RestartSec=5
+# On stop (a deploy) it takes no new work and lets running actions finish; no
+# tool call comes close to this, and gunicorn's unit allows the same.
+KillSignal=SIGTERM
+TimeoutStopSec=330
+
+[Install]
+WantedBy=multi-user.target

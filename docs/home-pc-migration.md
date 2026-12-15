@@ -288,6 +288,7 @@ first (same commands as step 7, other direction), or that data is lost.
 
 ```bash
 sudo systemctl status devops-agent            # running?
+sudo systemctl status devops-agent-worker     # runs approved actions
 sudo journalctl -u devops-agent -n 100        # app log
 sudo tail -f /var/log/devops-agent-error.log
 sudo tail /var/log/devops-agent-update.log    # deploys
@@ -297,3 +298,29 @@ sudo /usr/local/sbin/devops-agent-update      # deploy now instead of waiting
 
 A release that fails its health check is rolled back and not retried; the next merge
 replaces it. The site is down whenever the PC is off, asleep, restarting or offline.
+
+## Approval worker (added 2026-12-14)
+
+Approved actions (the Confirm button on an approval card) run in their own service,
+`devops-agent-worker` (`services/approval_worker.py`), not inside the web server. A deploy
+restarts the web server, and an action running inside it at that moment used to die with
+its card stuck on "Running". The worker is restarted first and finishes what it is running
+before it stops.
+
+`setup.sh` installs it on a new PC. On a PC that was set up before this, install it once,
+in WSL, after the release containing it has deployed (`git -C /var/www/devops-agent log -1`
+shows the merge):
+
+```bash
+sudo install -m 644 /var/www/devops-agent/deploy/home/devops-agent-worker.service /etc/systemd/system/
+sudo install -m 755 /var/www/devops-agent/deploy/home/update.sh /usr/local/sbin/devops-agent-update
+sudo systemctl daemon-reload
+sudo systemctl enable --now devops-agent-worker
+sudo systemctl status devops-agent-worker --no-pager   # "active (running)"
+ls -l /var/www/devops-agent/instance/approval-worker.heartbeat   # updated every 2 seconds
+```
+
+Until then, or whenever the worker is stopped, nothing breaks: the web server sees there
+is no worker heartbeat and runs approved actions itself, as before. A run handed to the
+worker that it hasn't started within 15 seconds while the worker is down is taken back
+by the web server. Logs: `sudo journalctl -u devops-agent-worker -n 100`.

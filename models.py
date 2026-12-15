@@ -3181,6 +3181,12 @@ class ApprovalRequest(db.Model):
     # Fernet-encrypted {filename, content, content_type} the requester downloads
     # once (a new key pair, a secret value). Cleared on download or expiry.
     download_payload = db.Column(db.Text, nullable=True)
+    # Run bookkeeping (services/approval_worker.py). run_queued_at: handed to the
+    # worker service instead of a thread in the web process. run_started_at: the
+    # tool call began; a row with it set is never started again, even after a
+    # crash, so an action can't run twice. Nullable: added at startup.
+    run_queued_at = db.Column(db.DateTime, nullable=True)
+    run_started_at = db.Column(db.DateTime, nullable=True)
 
     requester = db.relationship('User', foreign_keys=[requester_id], backref=db.backref('approval_requests_made', cascade='all, delete-orphan'))
     approver_user = db.relationship('User', foreign_keys=[approver_id], backref='approval_requests_decided')

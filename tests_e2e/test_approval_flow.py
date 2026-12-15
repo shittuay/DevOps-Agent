@@ -93,8 +93,32 @@ def _send(page, text):
     page.keyboard.press('Enter')
 
 
+@pytest.fixture(params=['web-thread', 'worker'])
+def runner(request, live_app, tmp_path, monkeypatch):
+    """Who runs the confirmed action: a thread in the web process (no worker
+    installed, or it is down), or the worker service (services/approval_worker.py)."""
+    import threading
+    from services.approval_worker import Worker
+    monkeypatch.setenv('APPROVAL_WORKER_HEARTBEAT', str(tmp_path / 'worker.heartbeat'))
+    if request.param == 'web-thread':
+        yield request.param
+        return
+    worker = Worker(live_app)
+    thread = threading.Thread(target=worker.serve, daemon=True)
+    thread.start()
+    from services import approval_service
+    for _ in range(50):
+        if approval_service.worker_alive():
+            break
+        threading.Event().wait(0.1)
+    assert approval_service.worker_alive(), 'worker never wrote its heartbeat'
+    yield request.param
+    worker.stop()
+    thread.join(timeout=30)
+
+
 def test_confirm_runs_once_shows_the_result_and_continues(
-        logged_in_page, base_url, owner, scripted_kimi, fake_cloud, live_app):
+        runner, logged_in_page, base_url, owner, scripted_kimi, fake_cloud, live_app):
     page = logged_in_page
     page.goto(f'{base_url}/chat')
     _send(page, ASK)
@@ -127,6 +151,9 @@ def test_confirm_runs_once_shows_the_result_and_continues(
     with live_app.app_context():
         reqs = ApprovalRequest.query.filter_by(requester_id=owner['id']).all()
         assert [r.status for r in reqs] == ['executed']
+        # Handed over through the queue only when the worker is up; started once either way.
+        assert (reqs[0].run_queued_at is not None) == (runner == 'worker')
+        assert reqs[0].run_started_at is not None
         assert reqs[0].conversation_id, 'the approval must belong to the chat it came from'
         assert ChatMessage.query.filter(
             ChatMessage.conversation_id == reqs[0].conversation_id,
