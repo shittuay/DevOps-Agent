@@ -2419,6 +2419,20 @@ check your account" when it was only queued behind others (`run_queued_at` set,
 "waiting to start"). `alert_stuck_runs` and `_notify_finished` share `_notify_users()` (in-app
 rows committed together, then a push per recipient) instead of two copies of that block.
 
+2026-12-16 scheduled review: **Drift works for ordinary accounts.** Capture from AWS, Run
+Drift Scan, add/remove baseline and Terraform import (`routes/drift.py`) were `@approver_required`,
+the *platform* role only a platform admin can grant, so every customer got "Approver access
+required" on their own account's drift (the tests set `role='approver'` to get past it). Every
+service call there is scoped to `current_user.id`, so they now use `@write_required` (viewers still
+refused). **`approver_required` is for reviewing other people's requests, never for a feature that
+acts on the caller's own data.** Also: `k8s_access._ca_file()` cached EKS CA certs in a fixed
+`/tmp/devops-agent-eks-ca` folder; another local account could pre-create it and plant a CA under
+the expected name, so TLS to the cluster (which carries the user's bearer token) would trust it. It
+now uses a 0700 `mkdtemp` directory per process. Guard: `tests/test_review_2026_12_16.py`.
+Noted, not changed: `_eks_connection`'s 10-minute token cache is keyed by (user, region, cluster), so
+after a user reconnects a *different* AWS account the old account's cluster stays reachable until it
+expires.
+
 2026-12-14 scheduled review: **deleting an ARN-keyed resource now removes it from the inventory.**
 The sync stores ARNs for Lambda, DynamoDB, SQS and ElastiCache, but their delete tools take a
 name, table name, queue URL or cluster id, so `_purge_synced_resource()`'s exact match never found

@@ -32,6 +32,9 @@ ALLOWED_5XX = {
     'api_status_health': {503},   # degraded-dependency health signal
     'get_tools': {503},           # agent not initialized without real API key
     'test_aws_connection': {502}, # upstream AWS unreachable / no credentials
+    # No AWS account: DriftScanError -> 502 scan_failed, never an empty success.
+    'drift.api_capture_baselines': {502},
+    'drift.api_scan': {502},
     'sync_status': {500},         # Celery result backend (Redis) absent
     # Agent (Kimi/Claude) is not initialized without a real API key, so these
     # chat-path routes return a deliberate 503 'Agent not initialized'.
