@@ -26,6 +26,7 @@ import re
 import secrets
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlencode
 
@@ -51,6 +52,10 @@ class Identity:
     name: Optional[str]
     provider: str
     groups: Optional[List[str]] = None
+    # SAML only: the signed assertion's ID and the time it stops being valid,
+    # so the ACS can refuse a second use of the same assertion.
+    assertion_id: Optional[str] = None
+    expires_at: Optional[datetime] = None
 
 
 # Roles that may be granted via IdP group mapping (owner is never auto-granted).

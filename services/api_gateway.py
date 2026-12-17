@@ -5,6 +5,7 @@ Provides public API access, API key management, rate limiting, and webhooks out.
 Uses database persistence for all data.
 """
 
+from src.utils.client_ip import client_ip
 import logging
 from typing import Optional, List, Dict, Any, Callable
 from datetime import datetime, timedelta, date
@@ -202,7 +203,7 @@ class APIGatewayService:
         # Update last used
         db = self._get_db()
         api_key.last_used_at = utcnow()
-        api_key.last_used_ip = request.remote_addr
+        api_key.last_used_ip = client_ip()
         db.session.commit()
 
         return api_key, None
@@ -432,8 +433,11 @@ class APIGatewayService:
                 'response': response.text[:500]
             }
 
+        except UnsafeUrlError:
+            return {'success': False, 'error': 'The webhook URL redirected to a private/internal network (blocked by SSRF protection).'}
         except Exception as e:
-            return {'success': False, 'error': str(e)}
+            logger.info(f"Test delivery to webhook {webhook_id} failed: {e}")
+            return {'success': False, 'error': 'Could not reach the webhook URL.'}
 
     def get_webhook_deliveries(self, webhook_id: int, limit: int = 50,
                                 user_id: Optional[int] = None) -> List[Any]:
