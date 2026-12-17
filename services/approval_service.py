@@ -496,30 +496,12 @@ def get_pending_for_approver(approver_id: int) -> list:
 
 
 def _execute_tool(req) -> dict:
-    """Execute the stored tool call by looking it up in the agent's tool registry.
+    """Run an approved tool call through DevOpsAgent.run_tool_direct.
 
-    Must set the requester's cloud credential context before running the tool —
-    without it, aws_tools._get_boto_client has no user to look up credentials for
-    (see _set_cloud_user_context's callers in src/agent/core.py), which either
-    fails closed with "Authentication required" or, worse, runs against whatever
-    user context a previous request left behind on this greenlet.
-
-    Also mirrors the three instrumentation calls every other tool-execution site
-    in src/agent/core.py makes around a real handler invocation — this is the
-    approve-and-run path for exactly the tool calls flagged high/medium risk, so
-    skipping them here left every approved delete/terminate/etc. with no
-    InfrastructureChange audit row (and no purge from the synced-resource list)
-    and no Execution Integrity read-back verification, the two things this class
-    of tool call needs most:
-      - _record_tool_call: per-call observability (see core._record_tool_call).
-      - _verify_and_annotate: read-back-verifies a create/delete/update and
-        attaches result['_verification'].
-      - _audit_infrastructure_change: writes the audit trail row — runs last so
-        a destructive row can record the verification result (Phase 5 rule 10).
-    These read self._current_user_id / self._current_conversation_id
-    (greenlet-local, same mechanism as the cloud credential context above), so
-    they must be set alongside it and cleared in the same finally, and the
-    per-turn trackers reset first (agent._reset_turn_tool_state()).
+    That helper sets the requester's credential context and records, verifies
+    and audits the call like the chat loop does. This path once ran the handler
+    itself and skipped those, so approved deletes had no audit row or read-back
+    check (see CLAUDE_RUNBOOK.md's 2026-09-06 entry).
     """
     from services.aws_permissions import PERMISSION_TOOL
     if req.tool_name == PERMISSION_TOOL:
@@ -539,33 +521,15 @@ def _execute_tool(req) -> dict:
         tool_name = req.tool_name
         if tool_name not in agent.tools:
             return {'success': False, 'error': f'Unknown tool: {tool_name}'}
-        tool_input = req.tool_input or {}
         try:
-            # This is a 4th tool-execution entry point — reset the per-turn
-            # trackers _verify_and_annotate reads (stale on a pooled worker).
-            agent._reset_turn_tool_state()
-            agent._set_cloud_user_context(req.requester_id)
-            agent._current_user_id = req.requester_id
-            agent._current_conversation_id = req.conversation_id
-            try:
-                result = agent.tools[tool_name](**tool_input)
-            except Exception as e:
-                result = {'success': False, 'error': str(e)}
-                agent._record_tool_call(tool_name, result, outcome='raised')
-                _invalidate_read_cache(req.requester_id)
-                return result
-            # Order matches core.py's model-loop sites (Phase 5): record, then
-            # verify (attaches result['_verification']), then audit — so the
-            # rule-10 destructive audit trail can read the verification result.
-            agent._record_tool_call(tool_name, result, outcome='ran')
-            _invalidate_read_cache(req.requester_id)
-            result = agent._verify_and_annotate(tool_name, tool_input, result)
-            agent._audit_infrastructure_change(tool_name, tool_input, result)
-            return result
-        finally:
-            agent._current_user_id = None
-            agent._current_conversation_id = None
-            agent._clear_cloud_user_context()
+            result = agent.run_tool_direct(req.requester_id, tool_name, req.tool_input or {},
+                                           conversation_id=req.conversation_id)
+        except Exception as e:
+            return {'success': False, 'error': str(e)}
+        # A risky read (e.g. a secret value) is not a mutation, so the helper
+        # leaves the cache alone; an approved action always clears it.
+        _invalidate_read_cache(req.requester_id)
+        return result
     except Exception as e:
         logger.error(f"_execute_tool failed for {req.tool_name}: {e}", exc_info=True)
         return {'success': False, 'error': str(e)}

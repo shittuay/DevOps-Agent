@@ -88,15 +88,10 @@ def execute_tool():
             payload.pop('ran_now', None)
             return jsonify(payload), status
 
-    # process_message_isolated/process_message_streaming are the only two entry
-    # points that set this automatically. Direct tool execution here bypasses
-    # both, so without this call aws_tools._get_boto_client (and the Azure/GCP
-    # equivalents) has no per-user credential context to look up — same gap
-    # fixed for services/approval_service.py's _execute_tool.
-    if api_user:
-        agent._set_cloud_user_context(api_user.id)
+    # run_tool_direct sets the user's credential context and records, verifies
+    # and audits the call like the chat loop does.
     try:
-        result = agent.tools[tool_name](**params)
+        result = agent.run_tool_direct(api_user.id if api_user else None, tool_name, params)
         return jsonify({'tool': tool_name, 'result': result})
     except TypeError as e:
         logger.warning("Tool param error for %s: %s", tool_name, e)
@@ -104,6 +99,3 @@ def execute_tool():
     except Exception as e:
         logger.error("Tool execution error for %s: %s", tool_name, e, exc_info=True)
         return jsonify({'error': str(e), 'tool': tool_name}), 500
-    finally:
-        if api_user:
-            agent._clear_cloud_user_context()

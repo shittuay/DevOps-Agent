@@ -29,8 +29,21 @@ def agent_with_tools(app):
         'delete_vpc',
     ]
 
+    from src.agent.core import DevOpsAgent
+
     class _FakeAgent:
         tools = {n: _make(n) for n in tool_names}
+        config = {'tool_cache.enabled': False}
+        _current_user_id = None
+        _current_conversation_id = None
+        run_tool_direct = DevOpsAgent.run_tool_direct
+        _invoke_tool_cached = DevOpsAgent._invoke_tool_cached
+        _invalidate_user_read_cache = DevOpsAgent._invalidate_user_read_cache
+
+        def _reset_turn_tool_state(self): pass
+        def _record_tool_call(self, *a, **k): pass
+        def _verify_and_annotate(self, name, inp, result): return result
+        def _audit_infrastructure_change(self, *a, **k): pass
 
         def _set_cloud_user_context(self, user_id=None):
             calls.append(('_set_cloud_user_context', {'user_id': user_id}))

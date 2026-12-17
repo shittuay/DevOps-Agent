@@ -26,150 +26,17 @@ class ValidationResult:
 class SafetyValidator:
     """Validates operations for safety before execution."""
 
-    # Destructive operation patterns
-    DESTRUCTIVE_PATTERNS = [
-        # Delete operations
-        r'\bdelete\b.*\b(all|everything|\*)\b',
-        r'\bremove\b.*\b(all|everything|\*)\b',
-        r'\bdrop\b.*\b(database|table|all)\b',
-        r'\btruncate\b.*\btable\b',
-
-        # System commands
-        r'\brm\s+-rf\s+/',
-        r'\brm\s+-rf\s+\*',
-        r'\bmkfs\b',
-        r'\bdd\s+if=',
-        r'>\s*/dev/sd[a-z]',
-
-        # Kubernetes destructive
-        r'\bkubectl\s+delete\b.*\b(all|namespace)\b',
-        r'\bkubectl\s+delete\b.*-A\b',
-        r'\bkubectl\s+delete\b.*--all\b',
-
-        # AWS destructive
-        r'\bterminate-instances\b',
-        r'\bdelete-stack\b',
-        r'\bdelete-cluster\b',
-        r'\bdelete-bucket\b',
-
-        # Format/wipe operations
-        r'\bformat\b',
-        r'\bwipe\b',
-    ]
-
-    # High-risk operation patterns (require confirmation)
-    HIGH_RISK_PATTERNS = [
-        # Production operations
-        r'\bprod(uction)?\b',
-        r'\blive\b',
-
-        # Scale operations
-        r'\bscale\b.*\b(down|to\s+0)\b',
-
-        # Restart operations
-        r'\brestart\b',
-        r'\breboot\b',
-
-        # Data operations
-        r'\bmigrat(e|ion)\b',
-        r'\brollback\b',
-    ]
-
-    # Pentest tool patterns (require additional authorization)
-    PENTEST_TOOL_PATTERNS = [
-        r'\bnmap\b',
-        r'\bnikto\b',
-        r'\bsqlmap\b',
-        r'\bmetasploit\b',
-        r'\bburp\b',
-        r'\bzap\b',
-        r'\bhydra\b',
-        r'\bjohn\b',
-        r'\bhashcat\b',
-        r'\bwpscan\b',
-        r'\bwireshark\b',
-        r'\btcpdump\b',
-    ]
-
     def __init__(self, dangerous_commands: Optional[List[str]] = None, pentest_config: Optional[Dict[str, Any]] = None):
         """
         Initialize safety validator.
 
         Args:
-            dangerous_commands: List of dangerous command patterns
+            dangerous_commands: config's safety.dangerous_commands. Stored only;
+                execute_command enforces it (command_tools.configure_dangerous_commands).
             pentest_config: Penetration testing configuration
         """
         self.dangerous_commands = dangerous_commands or []
         self.pentest_config = pentest_config or {}
-
-    def validate_command(self, command: str) -> ValidationResult:
-        """
-        Validate a shell command for safety.
-
-        Args:
-            command: Command to validate
-
-        Returns:
-            ValidationResult with safety assessment
-        """
-        command_lower = command.lower()
-
-        # Check against configured dangerous commands
-        for dangerous_pattern in self.dangerous_commands:
-            if dangerous_pattern.lower() in command_lower:
-                return ValidationResult(
-                    is_safe=False,
-                    reason=f"Command matches dangerous pattern: {dangerous_pattern}",
-                    requires_confirmation=False,
-                    risk_level='critical'
-                )
-
-        # Check destructive patterns
-        for pattern in self.DESTRUCTIVE_PATTERNS:
-            if re.search(pattern, command_lower):
-                return ValidationResult(
-                    is_safe=False,
-                    reason=f"Command matches destructive pattern: {pattern}",
-                    requires_confirmation=False,
-                    risk_level='critical'
-                )
-
-        # Check pentest tool patterns
-        for pattern in self.PENTEST_TOOL_PATTERNS:
-            if re.search(pattern, command_lower):
-                pentest_enabled = self.pentest_config.get('enabled', False)
-                if not pentest_enabled:
-                    return ValidationResult(
-                        is_safe=False,
-                        reason=f"Penetration testing tools disabled in configuration",
-                        requires_confirmation=False,
-                        risk_level='critical'
-                    )
-
-                return ValidationResult(
-                    is_safe=True,
-                    reason=f"Command uses penetration testing tool - requires authorization",
-                    requires_confirmation=True,
-                    risk_level='high'
-                )
-
-        # Check high-risk patterns
-        for pattern in self.HIGH_RISK_PATTERNS:
-            if re.search(pattern, command_lower):
-                return ValidationResult(
-                    is_safe=True,
-                    reason=f"Command matches high-risk pattern: {pattern}",
-                    requires_confirmation=True,
-                    risk_level='high'
-                )
-
-        # Command looks safe
-        return ValidationResult(
-            is_safe=True,
-            reason="Command passed safety checks",
-            requires_confirmation=False,
-            risk_level='low'
-        )
 
     def validate_tool_call(
         self,
@@ -894,55 +761,6 @@ class SafetyValidator:
         if any(s in name for s in cls._MEDIUM_RISK_NAME_SUBSTRINGS):
             return True
         return False
-
-    def validate_resource_operation(
-        self,
-        operation: str,
-        resource_type: str,
-        environment: Optional[str] = None
-    ) -> ValidationResult:
-        """
-        Validate a resource operation for safety.
-
-        Args:
-            operation: Operation being performed (create, delete, update, etc.)
-            resource_type: Type of resource (ec2, deployment, database, etc.)
-            environment: Environment (production, staging, dev)
-
-        Returns:
-            ValidationResult with safety assessment
-        """
-        destructive_operations = {'delete', 'terminate', 'destroy', 'drop'}
-        critical_resources = {'database', 'cluster', 'namespace', 'vpc'}
-
-        risk_level = 'low'
-        requires_confirmation = False
-
-        # Check for destructive operations
-        if operation.lower() in destructive_operations:
-            risk_level = 'high'
-            requires_confirmation = True
-
-            # Extra critical if on production
-            if environment and environment.lower() in ('production', 'prod', 'live'):
-                risk_level = 'critical'
-
-            # Extra critical if critical resource
-            if resource_type.lower() in critical_resources:
-                risk_level = 'critical'
-
-        # Check for production environment
-        if environment and environment.lower() in ('production', 'prod', 'live'):
-            if risk_level == 'low':
-                risk_level = 'medium'
-            requires_confirmation = True
-
-        return ValidationResult(
-            is_safe=True,
-            reason=f"{operation} on {resource_type} in {environment or 'unknown'} environment",
-            requires_confirmation=requires_confirmation,
-            risk_level=risk_level
-        )
 
     @staticmethod
     def sanitize_output(output: str, max_length: int = 10000) -> str:
