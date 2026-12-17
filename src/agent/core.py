@@ -1019,6 +1019,15 @@ class DevOpsAgent:
         self._tool_event_callback = callback
 
     _DESTRUCTIVE_PREFIXES = ('delete_', 'terminate_', 'destroy_', 'remove_', 'drop_', 'purge_')
+    # Deletes of a part of a resource, named by the parent's id (bucket_name,
+    # cluster_name). They are audited, but the parent still exists: it must not
+    # leave the synced inventory or be announced as resource.deleted.
+    _PARTIAL_DELETE_TOOLS = frozenset({
+        'delete_s3_object', 'delete_s3_objects_batch', 'delete_s3_bucket_policy',
+        'delete_s3_website', 'delete_s3_bucket_tags', 'delete_s3_lifecycle_policy',
+        'delete_s3_replication', 'delete_eks_node_group', 'delete_eks_fargate_profile',
+        'delete_eks_access_entry', 'delete_eks_addon',
+    })
     # Deletes of a whole synced resource, by tool-name slug (prefix stripped), mapped to
     # the resource_type services/infrastructure_sync.py stores. Only these purge the
     # synced inventory. Any other destructive tool (delete_s3_object,
@@ -1215,13 +1224,16 @@ class DevOpsAgent:
 
             # Also purge from the sync list (delete only — a create doesn't
             # remove anything from the user's synced inventory).
-            if resource_id and is_destructive:
+            is_partial = tool_name in self._PARTIAL_DELETE_TOOLS
+            if is_partial:
+                change_details['parent_resource_id'] = resource_id
+            if resource_id and is_destructive and not is_partial:
                 self._purge_synced_resource(user_id, resource_type, resource_id,
                                             region=tool_input.get('region'))
 
             db.session.commit()
             self.logger.info(f"Audit log created for chat {action_type}: {tool_name} / {resource_id}")
-            if action_type in ('create', 'delete'):
+            if action_type in ('create', 'delete') and not is_partial:
                 try:
                     from services.api_gateway import dispatch_webhook_event
                     dispatch_webhook_event(user_id, f'resource.{action_type}d', {
