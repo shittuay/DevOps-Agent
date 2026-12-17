@@ -79,31 +79,47 @@ def _sse_with_keepalive(events, interval=COACH_KEEPALIVE_SECONDS):
 
     The first keep-alive goes out at once so the response headers reach the proxy immediately.
     `events` must not need the Flask request context: it runs on another thread.
+
+    If the client goes away (the WSGI server closes this generator), the worker stops at its
+    next item and closes `events`, which ends the model stream instead of reading (and paying
+    for) the rest of an answer nobody will see.
     """
     import queue
     import threading
 
     done = object()
+    stop = threading.Event()
     q: queue.Queue = queue.Queue()
 
     def pump():
         try:
             for item in events:
+                if stop.is_set():
+                    break
                 q.put(item)
         finally:
+            close = getattr(events, 'close', None)
+            if close is not None:
+                try:
+                    close()
+                except Exception:  # noqa: BLE001 — best effort; the thread is ending anyway
+                    pass
             q.put(done)
 
     threading.Thread(target=pump, daemon=True, name='coach-stream').start()
-    yield SSE_KEEPALIVE
-    while True:
-        try:
-            item = q.get(timeout=interval)
-        except queue.Empty:
-            yield SSE_KEEPALIVE
-            continue
-        if item is done:
-            return
-        yield item
+    try:
+        yield SSE_KEEPALIVE
+        while True:
+            try:
+                item = q.get(timeout=interval)
+            except queue.Empty:
+                yield SSE_KEEPALIVE
+                continue
+            if item is done:
+                return
+            yield item
+    finally:
+        stop.set()
 
 def _json_after_keepalive(work, finish, interval=COACH_KEEPALIVE_SECONDS):
     """Run work() on a worker thread, sending a space every `interval` seconds until it ends,
@@ -236,8 +252,8 @@ def api_list():
 @login_required
 def api_update_progress():
     data = request.get_json() or {}
-    module_id = data.get('module_id', '').strip()
-    phase_id = data.get('phase_id', '').strip()
+    module_id = str(data.get('module_id') or '').strip()
+    phase_id = str(data.get('phase_id') or '').strip()
 
     if not module_id or not phase_id:
         return jsonify({'error': 'module_id and phase_id are required'}), 400
@@ -282,8 +298,8 @@ def api_ai_guide():
     from src.agent.guardrails import screen_message
 
     data = request.get_json() or {}
-    module_id = data.get('module_id', '').strip()
-    question = sanitize_input(data.get('question', '').strip())
+    module_id = str(data.get('module_id') or '').strip()
+    question = sanitize_input(str(data.get('question') or '').strip())
 
     if not module_id or not question:
         return jsonify({'error': 'module_id and question are required'}), 400
@@ -336,16 +352,7 @@ def api_ai_guide():
         db.session.commit()
         return jsonify({'error': 'Message blocked by content policy. Repeated violations may result in account suspension.'}), 400
 
-    # Find module context
-    module_ctx = None
-    for phase in CURRICULUM:
-        for module in phase["modules"]:
-            if module["id"] == module_id:
-                module_ctx = {"phase": phase, "module": module}
-                break
-        if module_ctx:
-            break
-
+    module_ctx = _get_module_ctx(module_id)
     if not module_ctx:
         return jsonify({'error': 'Module not found'}), 404
 
@@ -384,14 +391,21 @@ def api_ai_guide():
                 ],
             )
             got_text = False
-            for chunk in stream:
-                if not chunk.choices:
-                    continue
-                # Only the answer is streamed; a reasoning model's reasoning_content is not shown.
-                text = chunk.choices[0].delta.content or ''
-                if text:
-                    got_text = True
-                    yield f"data: {json.dumps({'text': text})}\n\n"
+            try:
+                for chunk in stream:
+                    if not chunk.choices:
+                        continue
+                    # Only the answer is streamed; a reasoning model's reasoning_content is not shown.
+                    text = chunk.choices[0].delta.content or ''
+                    if text:
+                        got_text = True
+                        yield f"data: {json.dumps({'text': text})}\n\n"
+            finally:
+                # Also runs when the learner leaves mid-answer (_sse_with_keepalive closes this
+                # generator): drop the HTTP stream so Moonshot stops generating for us.
+                close = getattr(stream, 'close', None)
+                if close is not None:
+                    close()
 
             if not got_text:
                 logger.warning('AI guide: model %s returned no answer text for module %s', model, module_id)
@@ -471,7 +485,7 @@ def _get_module_ctx(module_id):
 def api_quiz_generate():
     """Ask Claude to generate 5 multiple-choice questions for a module."""
     data = request.get_json() or {}
-    module_id = data.get('module_id', '').strip()
+    module_id = str(data.get('module_id') or '').strip()
 
     ctx = _get_module_ctx(module_id)
     if not ctx:
@@ -557,11 +571,14 @@ Rules:
 def api_quiz_submit():
     """Score a completed quiz and save the attempt."""
     data = request.get_json() or {}
-    module_id = data.get('module_id', '').strip()
+    module_id = str(data.get('module_id') or '').strip()
     user_answers = data.get('answers', [])
 
     if not module_id or not user_answers:
         return jsonify({'error': 'module_id and answers are required'}), 400
+    if not isinstance(user_answers, list) or not all(
+            isinstance(a, int) and not isinstance(a, bool) for a in user_answers):
+        return jsonify({'error': 'answers must be a list of option numbers'}), 400
 
     # Use server-side questions (stored in DB) to prevent score manipulation
     pending = UserPendingQuiz.query.filter_by(
