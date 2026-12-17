@@ -12,6 +12,20 @@ organizations_bp = Blueprint('organizations', __name__, url_prefix='/organizatio
 _ORG_ROLES = {'owner', 'admin', 'member', 'billing', 'viewer'}
 
 
+def _is_last_owner(org_id, membership) -> bool:
+    """True if `membership` is the organization's only active owner.
+
+    Demoting or removing that member would leave nobody able to manage owner-only
+    settings or grant ownership again.
+    """
+    from models import OrganizationMember
+    if not membership or membership.role != 'owner' or not membership.is_active:
+        return False
+    owners = OrganizationMember.query.filter_by(
+        organization_id=org_id, role='owner', is_active=True).count()
+    return owners <= 1
+
+
 def org_admin_required(f):
     """Decorator to require organization admin role"""
     @wraps(f)
@@ -213,6 +227,10 @@ def update_member_role(org_id, user_id):
         flash('Only an organization owner can grant or change owner access.', 'error')
         return redirect(url_for('organizations.list_members', org_id=org_id))
 
+    if new_role != 'owner' and _is_last_owner(org_id, target_membership):
+        flash('Make another member an owner first; an organization needs at least one owner.', 'error')
+        return redirect(url_for('organizations.list_members', org_id=org_id))
+
     if service.update_member_role(org_id, user_id, new_role):
         flash('Member role updated!', 'success')
     else:
@@ -238,6 +256,10 @@ def remove_member(org_id, user_id):
     # update_member_role above already guards against for role changes.
     if target_membership and target_membership.role == 'owner' and not caller_is_owner:
         flash('Only an organization owner can remove another owner.', 'error')
+        return redirect(url_for('organizations.list_members', org_id=org_id))
+
+    if _is_last_owner(org_id, target_membership):
+        flash('Make another member an owner first; an organization needs at least one owner.', 'error')
         return redirect(url_for('organizations.list_members', org_id=org_id))
 
     if service.remove_member(org_id, user_id):

@@ -74,7 +74,7 @@ class AnthropicProvider(ModelProvider):
 
     @property
     def model(self):
-        return os.environ.get('CLAUDE_MODEL', 'claude-sonnet-4-20250514')
+        return os.environ.get('CLAUDE_MODEL', 'claude-sonnet-5-5')
 
     def is_available(self) -> bool:
         return bool(self.api_key) and super().is_available()
@@ -84,7 +84,8 @@ class AnthropicProvider(ModelProvider):
         client = anthropic.Anthropic(api_key=self.api_key)
         params = {
             'model': self.model,
-            'max_tokens': kwargs.get('max_tokens', 4096),
+            # Thinking (always on for the 5.5 models) counts toward max_tokens.
+            'max_tokens': kwargs.get('max_tokens', 16000),
             'messages': messages,
         }
         if system:
@@ -92,7 +93,8 @@ class AnthropicProvider(ModelProvider):
         try:
             response = client.messages.create(**params)
             self.mark_success()
-            return response.content[0].text
+            # A response can start with thinking blocks, or be empty on a refusal.
+            return ''.join(b.text for b in response.content if b.type == 'text')
         except Exception as e:
             self.mark_failure()
             raise
@@ -102,7 +104,7 @@ class AnthropicProvider(ModelProvider):
         client = anthropic.Anthropic(api_key=self.api_key)
         params = {
             'model': self.model,
-            'max_tokens': kwargs.get('max_tokens', 4096),
+            'max_tokens': kwargs.get('max_tokens', 16000),
             'messages': messages,
         }
         if system:
