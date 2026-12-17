@@ -5,6 +5,7 @@ Provides public API access, API key management, rate limiting, and webhooks out.
 Uses database persistence for all data.
 """
 
+from src.utils.client_ip import client_ip
 import logging
 from typing import Optional, List, Dict, Any, Callable
 from datetime import datetime, timedelta, date
@@ -202,7 +203,7 @@ class APIGatewayService:
         # Update last used
         db = self._get_db()
         api_key.last_used_at = utcnow()
-        api_key.last_used_ip = request.remote_addr
+        api_key.last_used_ip = client_ip()
         db.session.commit()
 
         return api_key, None

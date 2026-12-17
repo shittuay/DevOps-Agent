@@ -1,6 +1,7 @@
 """
 Curriculum routes — DevOps Engineer learning roadmap.
 """
+from src.utils.client_ip import client_ip
 import json
 import os
 import logging
@@ -252,7 +253,7 @@ def api_ai_guide():
                 action='banner_shown',
                 resources_provided=resources,
                 user_country=country_code,
-                user_ip=request.remote_addr,
+                user_ip=client_ip(),
                 user_agent=request.headers.get('User-Agent', '')[:500],
             )
             db.session.add(crisis_incident)

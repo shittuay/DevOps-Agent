@@ -1,6 +1,7 @@
 """
 API Gateway Routes
 """
+from src.utils.client_ip import client_ip
 from flask import Blueprint, render_template, request, jsonify, flash, redirect, url_for
 from flask_login import login_required, current_user
 from functools import wraps
@@ -58,7 +59,7 @@ def _api_key_checked(f, capability: str):
 
         if not key_record:
             return jsonify({'error': 'Invalid API key', 'docs': '/developers'}), 401
-        if not key_ip_allowed(key_record, request.remote_addr):
+        if not key_ip_allowed(key_record, client_ip()):
             return jsonify({'error': 'This API key is not allowed from your IP address'}), 403
         if not key_allows(key_record, capability):
             return jsonify({'error': f"This API key's scopes do not allow '{capability}'",
