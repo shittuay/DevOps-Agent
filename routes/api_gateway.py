@@ -1,6 +1,7 @@
 """
 API Gateway Routes
 """
+from src.utils.client_ip import client_ip
 from flask import Blueprint, render_template, request, jsonify, flash, redirect, url_for
 from flask_login import login_required, current_user
 from functools import wraps
@@ -18,6 +19,11 @@ _WEBHOOK_EVENTS = [
     # Sent when a budget alert (Settings > Budgets) goes over its threshold.
     {'id': 'cost.threshold', 'name': 'Budget Exceeded'},
 ]
+
+
+def _wants_json() -> bool:
+    """True for the pages' fetch() calls (Accept */* or JSON), False for a browser form post."""
+    return request.accept_mimetypes.best_match(['application/json', 'text/html']) == 'application/json'
 
 
 def _api_key_from_request():
@@ -58,7 +64,7 @@ def _api_key_checked(f, capability: str):
 
         if not key_record:
             return jsonify({'error': 'Invalid API key', 'docs': '/developers'}), 401
-        if not key_ip_allowed(key_record, request.remote_addr):
+        if not key_ip_allowed(key_record, client_ip()):
             return jsonify({'error': 'This API key is not allowed from your IP address'}), 403
         if not key_allows(key_record, capability):
             return jsonify({'error': f"This API key's scopes do not allow '{capability}'",
@@ -158,11 +164,10 @@ def revoke_key(key_id):
     from services.api_gateway import APIGatewayService
     service = APIGatewayService()
 
-    if service.revoke_api_key(key_id, current_user.id):
-        flash('API key revoked.', 'success')
-    else:
-        flash('Failed to revoke API key.', 'error')
-
+    ok = service.revoke_api_key(key_id, current_user.id)
+    if _wants_json():
+        return jsonify({'success': ok}) if ok else (jsonify({'success': False, 'error': 'API key not found'}), 404)
+    flash('API key revoked.' if ok else 'Failed to revoke API key.', 'success' if ok else 'error')
     return redirect(url_for('api_gateway.list_keys'))
 
 
@@ -217,11 +222,10 @@ def toggle_webhook(webhook_id):
     from services.api_gateway import APIGatewayService
     service = APIGatewayService()
 
-    if service.toggle_webhook(webhook_id, current_user.id):
-        flash('Webhook status updated.', 'success')
-    else:
-        flash('Failed to update webhook.', 'error')
-
+    ok = bool(service.toggle_webhook(webhook_id, current_user.id))
+    if _wants_json():
+        return jsonify({'success': ok}) if ok else (jsonify({'success': False, 'error': 'Webhook not found'}), 404)
+    flash('Webhook status updated.' if ok else 'Failed to update webhook.', 'success' if ok else 'error')
     return redirect(url_for('api_gateway.list_webhooks'))
 
 
@@ -232,11 +236,10 @@ def delete_webhook(webhook_id):
     from services.api_gateway import APIGatewayService
     service = APIGatewayService()
 
-    if service.delete_webhook(webhook_id, current_user.id):
-        flash('Webhook deleted.', 'success')
-    else:
-        flash('Failed to delete webhook.', 'error')
-
+    ok = bool(service.delete_webhook(webhook_id, current_user.id))
+    if _wants_json():
+        return jsonify({'success': ok}) if ok else (jsonify({'success': False, 'error': 'Webhook not found'}), 404)
+    flash('Webhook deleted.' if ok else 'Failed to delete webhook.', 'success' if ok else 'error')
     return redirect(url_for('api_gateway.list_webhooks'))
 
 
@@ -248,11 +251,19 @@ def test_webhook(webhook_id):
     service = APIGatewayService()
 
     result = service.test_webhook(webhook_id, current_user.id)
-    if result.get('success'):
+    ok = bool(result.get('success'))
+    if ok:
+        message = None
+    elif result.get('status_code'):
+        message = f"The endpoint answered HTTP {result['status_code']}."
+    else:
+        message = result.get('error') or 'The test delivery failed.'
+    if _wants_json():
+        return jsonify({'success': ok, 'status_code': result.get('status_code'), 'error': message})
+    if ok:
         flash('Test webhook delivered successfully!', 'success')
     else:
-        flash(f'Webhook test failed: {result.get("error")}', 'error')
-
+        flash(f'Webhook test failed: {message}', 'error')
     return redirect(url_for('api_gateway.list_webhooks'))
 
 
@@ -551,24 +562,17 @@ def api_execute_tool():
             f"key={api_key_record.id} tool={tool_name} risk={validation.risk_level}"
         )
 
-    # Set the requester's cloud credential context before running the tool —
-    # without it, aws_tools._get_boto_client (and the Azure/GCP equivalents)
-    # have no user to resolve credentials for; they either fail closed or,
-    # worse, run against whatever context a previous request left on this
-    # worker (see services/approval_service.py::_execute_tool for the same
-    # pattern, and CLAUDE.md's "Any code path that runs a tool outside
-    # process_message_isolated/process_message_streaming" note).
+    # run_tool_direct sets the user's credential context and records, verifies
+    # and audits the call like the chat loop does.
     from app import agent as _agent
-    _agent._set_cloud_user_context(user_id)
     try:
-        result = all_tools[tool_name]['handler'](**params)
+        result = _agent.run_tool_direct(user_id, tool_name, params,
+                                        handler=all_tools[tool_name]['handler'])
     except TypeError as e:
         return jsonify({'error': f'Invalid params for {tool_name}: {e}'}), 400
     except Exception as e:
         current_app.logger.error(f"Tool execution error {tool_name}: {e}", exc_info=True)
         return jsonify({'error': f'Tool execution failed: {e}'}), 500
-    finally:
-        _agent._clear_cloud_user_context()
 
     db.session.add(UsageLog(
         user_id=user_id, action_type='api_tool_use',
@@ -678,6 +682,8 @@ def api_agent_stream():
     prefs = UserPreferences.query.filter_by(user_id=user_id).first()
     prefs_provider = getattr(prefs, 'preferred_model_provider', None) if prefs else None
     model_config = resolve_model_with_preference(tier_name, prefs_provider)
+    from services.agent_preferences import agent_preferences
+    preferences_context, sandbox_active = agent_preferences(prefs)
 
     def generate():
         from services.secret_detector import redact_secrets, StreamingRedactor
@@ -690,6 +696,8 @@ def api_agent_stream():
                 user_id=user_id,
                 provider=model_config.provider if model_config.provider == 'kimi' else None,
                 model_override=model_config.model,
+                user_preferences_context=preferences_context,
+                sandbox_mode=sandbox_active,
             ):
                 if isinstance(chunk, dict):
                     if chunk.get('type') == 'tool_use':
@@ -852,6 +860,8 @@ def api_agent():
 
     model_config = resolve_model_with_preference(tier_name, prefs_provider)
     provider = model_config.provider
+    from services.agent_preferences import agent_preferences
+    preferences_context, sandbox_active = agent_preferences(prefs)
 
     try:
         response_text = agent_instance.process_message_isolated(
@@ -860,6 +870,8 @@ def api_agent():
             user_id=user_id,
             provider=provider if provider == 'kimi' else None,
             model_override=model_config.model,
+            user_preferences_context=preferences_context,
+            sandbox_mode=sandbox_active,
         )
         from services.secret_detector import redact_secrets
         response_text = redact_secrets(response_text)

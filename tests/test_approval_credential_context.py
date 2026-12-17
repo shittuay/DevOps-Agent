@@ -11,7 +11,7 @@ required" (silently no-opping a safety-critical action the requester thought
 had run) or, worse, could pick up whatever context a previous request left on
 this greenlet's thread-local and execute against the wrong user's account.
 """
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from services.approval_service import _execute_tool
@@ -25,9 +25,14 @@ def _fake_req(tool_name='some_tool', tool_input=None, requester_id=99, conversat
 
 
 def _passthrough_agent():
-    """A MagicMock agent whose _verify_and_annotate behaves like the real one
-    when nothing is verifiable: return the result unchanged."""
+    """A MagicMock agent running the real DevOpsAgent.run_tool_direct, whose
+    _verify_and_annotate behaves like the real one when nothing is verifiable:
+    return the result unchanged."""
+    from src.agent.core import DevOpsAgent
     fake_agent = MagicMock()
+    fake_agent.config = {}
+    for name in ('run_tool_direct', '_invoke_tool_cached', '_invalidate_user_read_cache'):
+        setattr(fake_agent, name, MethodType(getattr(DevOpsAgent, name), fake_agent))
     fake_agent._verify_and_annotate.side_effect = lambda name, ti, result: result
     return fake_agent
 

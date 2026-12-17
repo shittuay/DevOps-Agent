@@ -15,6 +15,20 @@ _LAST_OWNER_MESSAGE = ('An organization needs at least one owner. '
                        'Make another member an owner first.')
 
 
+def _is_last_owner(org_id, membership) -> bool:
+    """True if `membership` is the organization's only active owner.
+
+    Demoting or removing that member would leave nobody able to manage owner-only
+    settings or grant ownership again.
+    """
+    from models import OrganizationMember
+    if not membership or membership.role != 'owner' or not membership.is_active:
+        return False
+    owners = OrganizationMember.query.filter_by(
+        organization_id=org_id, role='owner', is_active=True).count()
+    return owners <= 1
+
+
 def org_admin_required(f):
     """Decorator to require organization admin role"""
     @wraps(f)
@@ -218,6 +232,9 @@ def update_member_role(org_id, user_id):
 
     if new_role != 'owner' and service.is_last_owner(org_id, user_id):
         flash(_LAST_OWNER_MESSAGE, 'error')
+        flash('An organization needs at least one owner. Make someone else owner first.', 'error')
+    if new_role != 'owner' and _is_last_owner(org_id, target_membership):
+        flash('Make another member an owner first; an organization needs at least one owner.', 'error')
         return redirect(url_for('organizations.list_members', org_id=org_id))
 
     if service.update_member_role(org_id, user_id, new_role):
@@ -249,6 +266,9 @@ def remove_member(org_id, user_id):
 
     if service.is_last_owner(org_id, user_id):
         flash(_LAST_OWNER_MESSAGE, 'error')
+        flash('An organization needs at least one owner. Make someone else owner first.', 'error')
+    if _is_last_owner(org_id, target_membership):
+        flash('Make another member an owner first; an organization needs at least one owner.', 'error')
         return redirect(url_for('organizations.list_members', org_id=org_id))
 
     if service.remove_member(org_id, user_id):

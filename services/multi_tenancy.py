@@ -240,8 +240,18 @@ class MultiTenancyService:
 
     def update_member_role(self, org_id: int, user_id: int, new_role: str) -> Optional[Any]:
         """Update a member's role. Never demotes the organization's only owner."""
+        OrganizationMember = self._get_member_model()
+        owners = OrganizationMember.query.filter_by(
+            organization_id=org_id, role='owner', is_active=True
+        ).all()
+        return len(owners) == 1 and owners[0].user_id == user_id
+
+    def update_member_role(self, org_id: int, user_id: int, new_role: str) -> Optional[Any]:
+        """Update a member's role. Refuses to demote the only owner (the org would have none)."""
         db = self._get_db()
         member = self.get_membership(org_id, user_id)
+        if member and new_role != 'owner' and self.is_last_owner(org_id, user_id):
+            return None
         if member:
             if new_role != 'owner' and self.is_last_owner(org_id, user_id):
                 return None
@@ -252,8 +262,11 @@ class MultiTenancyService:
 
     def remove_member(self, org_id: int, user_id: int) -> bool:
         """Remove a member from an organization. Never removes the only owner."""
+        """Remove a member from an organization. Refuses to remove the only owner."""
         db = self._get_db()
         member = self.get_membership(org_id, user_id)
+        if member and self.is_last_owner(org_id, user_id):
+            return False
         if member:
             if self.is_last_owner(org_id, user_id):
                 return False

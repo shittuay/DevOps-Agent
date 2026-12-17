@@ -12,7 +12,7 @@ This file gives targeted, actionable guidance for AI coding assistants working o
 
 - Core orchestration: `src/agent/core.py` (DevOpsAgent) - creates an Anthropic client, manages conversation flow, registers tools, handles tool_use responses, and enforces safety via `SafetyValidator`.
 - Conversation & API format: `src/agent/conversation.py` - ConversationManager converts messages into the block format expected by Claude, and stores tool results back into the conversation.
-- Safety: `src/agent/safety.py` - contains pattern lists and `validate_tool_call`/`validate_command` logic. Dangerous patterns are configured in `config/config.yaml`.
+- Safety: `src/agent/safety.py` - `validate_tool_call` classifies tool risk (see CLAUDE.md's Safety System). Tools run outside the chat loop go through `DevOpsAgent.run_tool_direct`.
 - Tool modules: `src/tools/*` (e.g., `aws_tools.py`, `kubernetes_tools.py`, `git_tools.py`) — each should return tool definitions with keys: `name`, `description`, `input_schema`, `handler`.
 - Web layer: `app.py` — wraps the same agent for a Flask UI, uses `models.py` (SQLite via Flask-SQLAlchemy) and `templates/` for pages. `app.py` initializes DB automatically on start.
 
