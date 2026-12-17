@@ -28,6 +28,9 @@
 .table th, .table td { padding: 12px; text-align: left; border-bottom: 1px solid var(--border-color); }
 </style>
 <script>
+function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 document.addEventListener('DOMContentLoaded', loadKeys);
 async function loadKeys() {
     const response = await fetch('/api-gateway/api/keys');
@@ -44,9 +47,9 @@ function renderKeys(keys) {
     }
     tbody.innerHTML = keys.map(k => `
         <tr>
-            <td>${k.name}</td>
-            <td><code>${k.key_prefix}****</code></td>
-            <td>${(k.scopes || []).join(', ')}</td>
+            <td>${esc(k.name)}</td>
+            <td><code>${esc(k.key_prefix)}****</code></td>
+            <td>${esc((k.scopes || []).join(', '))}</td>
             <td>${new Date(k.created_at).toLocaleDateString()}</td>
             <td>${k.last_used_at ? new Date(k.last_used_at).toLocaleDateString() : 'Never'}</td>
             <td><button class="btn btn-sm btn-danger" onclick="revokeKey(${k.id})">Revoke</button></td>

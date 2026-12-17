@@ -1,0 +1,32 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AssumeCustomerRoles",
+      "Effect": "Allow",
+      "Action": "sts:AssumeRole",
+      "Resource": "arn:aws:iam::*:role/*"
+    },
+    {
+      "Sid": "WhoAmIForBackupOwnerCheck",
+      "Effect": "Allow",
+      "Action": "sts:GetCallerIdentity",
+      "Resource": "*"
+    },
+    {
+      "Sid": "ReadAppSecrets",
+      "Effect": "Allow",
+      "Action": "secretsmanager:GetSecretValue",
+      "Resource": [
+        "arn:aws:secretsmanager:us-east-1:188046727805:secret:devops-agent/production-*",
+        "arn:aws:secretsmanager:us-east-1:188046727805:secret:ANTHROPIC_API_KEY-*"
+      ]
+    },
+    {
+      "Sid": "WriteDatabaseBackups",
+      "Effect": "Allow",
+      "Action": ["s3:PutObject", "s3:AbortMultipartUpload"],
+      "Resource": "arn:aws:s3:::REPLACE_WITH_BACKUP_S3_BUCKET/database-backups/*"
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+# Browser tests in tests_e2e/ (CI job "End-to-end (browser)"). On top of requirements.txt.
+# Chromium itself: `playwright install --with-deps chromium`.
+pytest==9.0.3
+pytest-playwright==0.10.0
+playwright==1.66.0

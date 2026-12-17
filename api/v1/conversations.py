@@ -345,17 +345,8 @@ def send_message(conversation_id):
     db.session.add(user_message)
     db.session.commit()
 
-    preferences_context = prefs.get_context_for_prompt() if prefs else None
-    sandbox_active = False
-    if prefs and prefs.learning_mode:
-        try:
-            from app import LEARNING_MODE_CONTEXT, SANDBOX_MODE_ADDENDUM
-            preferences_context = (preferences_context or '') + '\n\n' + LEARNING_MODE_CONTEXT
-            if prefs.sandbox_mode:
-                preferences_context += '\n' + SANDBOX_MODE_ADDENDUM
-                sandbox_active = True
-        except ImportError:
-            pass
+    from services.agent_preferences import agent_preferences
+    preferences_context, sandbox_active = agent_preferences(prefs)
 
     try:
         from services.memory_service import get_context_for_conversation
@@ -562,17 +553,8 @@ def api_v1_chat_stream():
     db.session.add(user_msg)
 
     # Preferences
-    preferences_context = prefs.get_context_for_prompt() if prefs else None
-    sandbox_active = False
-    if prefs and prefs.learning_mode:
-        try:
-            from app import LEARNING_MODE_CONTEXT, SANDBOX_MODE_ADDENDUM
-            preferences_context = (preferences_context or '') + '\n\n' + LEARNING_MODE_CONTEXT
-            if prefs.sandbox_mode:
-                preferences_context += '\n' + SANDBOX_MODE_ADDENDUM
-                sandbox_active = True
-        except ImportError:
-            pass
+    from services.agent_preferences import agent_preferences
+    preferences_context, sandbox_active = agent_preferences(prefs)
 
     # Build trial context for free-tier users
     trial_context = None
