@@ -2464,6 +2464,22 @@ check your account" when it was only queued behind others (`run_queued_at` set,
 "waiting to start"). `alert_stuck_runs` and `_notify_finished` share `_notify_users()` (in-app
 rows committed together, then a push per recipient) instead of two copies of that block.
 
+2026-12-17 scheduled review: **the Coach stops paying for an answer nobody will read.** The
+2026-12-16 keep-alive (`_sse_with_keepalive`) runs the model stream on a worker thread; when the
+learner closed the page, the response generator was closed but the thread kept reading the stream to
+the end (up to `COACH_MAX_TOKENS` of Moonshot output per abandoned question). The wrapper now sets a
+stop flag when it is closed, the worker breaks and closes the events generator, and `generate()`
+closes the provider stream in a `finally`. **Any new keep-alive wrapper that runs work on a thread
+must stop that work when the client goes away.** Also: `/api/quiz/submit` refuses answers that
+aren't a list of ints (a dict 500'd; booleans were scored), and the curriculum routes coerce
+`module_id`/`phase_id`/`question` to strings (a number 500'd). `api_ai_guide` uses `_get_module_ctx`
+instead of its own copy of the lookup. Guard: `tests/test_review_2026_12_17.py`. Noted, not
+changed: `/api/quiz/generate` sends each question's `correct` index to the browser (the page uses
+it for instant feedback), so the "server-side questions prevent score manipulation" comment on
+submit only stops edited questions, not a learner reading the answers; passing only marks the
+module complete. `_quiz_cache` is per-process and unbounded by module count (fine: the curriculum
+is fixed).
+
 2026-12-16 scheduled review: **Drift works for ordinary accounts.** Capture from AWS, Run
 Drift Scan, add/remove baseline and Terraform import (`routes/drift.py`) were `@approver_required`,
 the *platform* role only a platform admin can grant, so every customer got "Approver access
