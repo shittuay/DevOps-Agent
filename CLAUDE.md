@@ -593,6 +593,15 @@ shape as `create_route53_record`: its `private` parameter defaults to `False`, s
 without the caller explicitly passing `private=True` is published to GitHub with no confirmation,
 while its `github_delete_repo` sibling was already correctly high-risk via the `delete_` prefix.
 
+**Dangerous commands are refused inside `execute_command` (2026-10-17).** `command_tools`
+holds a built-in blocklist (`rm -rf /`, `drop database`, `delete all`, `mkfs`, `dd if=`, ...);
+config's `safety.dangerous_commands` adds to it via `configure_dangerous_commands()` (called in
+`DevOpsAgent.__init__`) and can never remove a built-in entry. Matching is case- and
+whitespace-insensitive and also checks the shell-split form, so quoting can't hide a match. A
+match is refused before the dry-run check and even after approval, on every path (chat,
+approvals, MCP, both APIs, `execute_script`). Before this the config list did nothing: only the
+dead `SafetyValidator.validate_command` read it. Guard: `tests/test_dangerous_commands.py`.
+
 **Action-aware risk classification:**
 - `manage_ec2_instance` — risk level depends on the `action` parameter:
   - `action='terminate'` → HIGH RISK (requires confirmation; escalates to CRITICAL on production instances)
@@ -1291,17 +1300,21 @@ Deferred (decisions recorded in the doc): Terraform generation, a `retry_queue`
 subsystem, SG-rule / tag update verification, surfacing `destructive-audit-alert`
 rows in a report (the `check-errors.yml` workflow meant for it was removed with EC2).
 
-**Partly fixed; flagged by the 2026-09-07 scheduled audit: four tool-execution paths bypass
-`DevOpsAgent._invoke_tool`.** `services/approval_service.py`'s `_execute_tool()` (approve-and-run
-for a deferred risky call) now calls `_record_tool_call`, `_verify_and_annotate` and
-`_audit_infrastructure_change` itself, so an approved terminate is verified and audited — but it
-still calls `agent.tools[name]` directly and so **never invalidates `READ_CACHE`**: a stale
-pre-approval read can be served for up to 60s afterward. Since 2026-10-14 the two
-direct APIs' **risky** calls run through the approval service and get all of it; their low-risk
-calls, and an approver's medium-risk call, still run the handler directly. `routes/mcp.py`'s
-`_handle_tools_call()` (MCP connector) still has **none** of it: no read-back verification, no `change_details.audit_trail` row, no cache
-invalidation. Routing all four through `_invoke_tool` + verify + audit is the structural fix. See
-CLAUDE_RUNBOOK.md's 2026-09-07 entry (re-checked 2026-10-14).
+**One path for tools run outside the chat loop (fixed 2026-10-17): `DevOpsAgent.run_tool_direct`.**
+The approve-and-run path (`approval_service._execute_tool`), the MCP connector
+(`routes/mcp._handle_tools_call`), `/api-gateway/v1/execute` and `/api/v1/tools/execute` each used
+to call the handler themselves, and each skipped a different part: MCP and the APIs' low-risk calls
+had no audit row (so no `resource.*` webhooks), no read-back check and no cache invalidation, and the
+approval path never cleared `READ_CACHE` (flagged by the 2026-09-07 audit). `run_tool_direct(user_id,
+name, args, conversation_id=, handler=)` resets the per-turn trackers, sets every provider's user
+context, runs the handler through `_invoke_tool_cached`, then records, verifies and audits in the
+chat loop's order, and clears everything in a `finally`. A handler that raises is recorded, the
+user's cache is dropped, and the exception propagates so each caller keeps its own error response.
+Approval gating stays with the caller. It does **not** file AWS permission requests (that is
+`_invoke_tool`, chat only). `tests/test_direct_tool_execution.py` fails if `x['handler'](...)` or
+`x.tools[name](...)` appears anywhere in `src/`, `services/`, `routes/`, `api/`, `app.py` or `main.py`
+outside `core.py`. Test stand-in agents must bind the real `run_tool_direct`/`_invoke_tool_cached`/
+`_invalidate_user_read_cache` (see `tests/test_approval_consistency.py`'s `_FakeAgent`).
 
 ## Historical Fixes & Gotchas
 
@@ -2244,9 +2257,8 @@ months a 30-day window spans and returns `source: 'cost_explorer'`; the DB fallb
 
 Step 6 done: alerts that were promised now go out.
 - **Outgoing webhooks** (`services/api_gateway.dispatch_webhook_event`): `resource.created` /
-  `resource.deleted` are sent from `DevOpsAgent._audit_infrastructure_change` (so from chat and
-  approved requests; direct `/execute`, `/api/v1/tools/execute` and MCP calls without an approval
-  step write no change row and send nothing yet), and `cost.threshold` from budget alerts. Only
+  `resource.deleted` are sent from `DevOpsAgent._audit_infrastructure_change` (chat, approved
+  requests, MCP and both direct-execution APIs, via `run_tool_direct` since 2026-10-17), and `cost.threshold` from budget alerts. Only
   `DELIVERED_EVENTS` are offered; resource.updated / alert.triggered / deployment.* were offered
   and never sent. Delivery runs on a daemon thread with its own app context; one SSRF-blocked
   endpoint no longer stops delivery to the rest; the body is the exact signed bytes
@@ -2690,8 +2702,8 @@ all three model paths, and the MCP connector) files an `ApprovalRequest`. Then:
   `tests/test_approval_background_run.py`.
 
 Still open: the CLI (no
-signed-in user) runs risky tools unconfirmed; an approver's medium-risk call through either API
-runs directly without verification/audit (it skips the approval service).
+signed-in user) runs risky tools unconfirmed. An approver's medium-risk call through either API
+skips the approval service but is verified and audited through `run_tool_direct` (2026-10-17).
 
 ### AWS permission requests (2026-10-15)
 
