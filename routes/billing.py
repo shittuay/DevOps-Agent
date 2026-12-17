@@ -14,6 +14,7 @@ from models import (
 )
 from src.utils import get_logger
 from services.credit_service import CreditService
+from services.rbac import admin_required
 from src.utils.timeutils import utcnow
 
 try:
@@ -218,7 +219,7 @@ def get_subscription():
 
     except Exception as e:
         logger.error(f"Error retrieving subscription: {str(e)}", exc_info=True)
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': 'Something went wrong. Please try again.'}), 500
 
 
 @billing_bp.route('/api/subscription/tiers', methods=['GET'])
@@ -231,7 +232,7 @@ def get_subscription_tiers():
         })
     except Exception as e:
         logger.error(f"Error retrieving tiers: {str(e)}", exc_info=True)
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': 'Something went wrong. Please try again.'}), 500
 
 
 @billing_bp.route('/api/subscription/upgrade', methods=['POST'])
@@ -299,7 +300,7 @@ def create_subscription_checkout_session():
 
     except Exception as e:
         logger.error(f"Error creating checkout: {str(e)}", exc_info=True)
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': 'Something went wrong. Please try again.'}), 500
 
 
 # ==================== CREDITS API ====================
@@ -365,7 +366,7 @@ def create_credits_checkout_session():
 
     except Exception as e:
         logger.error(f"Error creating checkout: {str(e)}", exc_info=True)
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': 'Something went wrong. Please try again.'}), 500
 
 
 @billing_bp.route('/api/credits/packs', methods=['GET'])
@@ -447,6 +448,7 @@ def get_billing_prices():
 
 @billing_bp.route('/api/stripe/status', methods=['GET'])
 @login_required
+@admin_required
 def stripe_status():
     """Diagnostic endpoint to check Stripe configuration (no secrets exposed)."""
     try:
@@ -477,7 +479,8 @@ def stripe_status():
         status['all_configured'] = all_configured
         return jsonify(status)
     except Exception as e:
-        return jsonify({'error': str(e), 'endpoint': 'stripe_status'}), 500
+        logger.error(f"Stripe status check failed: {e}", exc_info=True)
+        return jsonify({'error': 'Stripe status check failed', 'endpoint': 'stripe_status'}), 500
 
 
 # ==================== USAGE API ====================
@@ -508,7 +511,7 @@ def get_usage_history():
 
     except Exception as e:
         logger.error(f"Error retrieving usage history: {str(e)}", exc_info=True)
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': 'Something went wrong. Please try again.'}), 500
 
 
 @billing_bp.route('/api/usage/stats', methods=['GET'])
@@ -551,7 +554,7 @@ def get_usage_stats():
 
     except Exception as e:
         logger.error(f"Error retrieving usage stats: {str(e)}", exc_info=True)
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': 'Something went wrong. Please try again.'}), 500
 
 
 # ==================== STRIPE WEBHOOK ====================

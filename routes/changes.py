@@ -7,7 +7,7 @@ Manages infrastructure change requests with risk-based approval routing:
 - High risk (delete production, modify IAM) -> requires approval
 """
 
-from flask import Blueprint, request, jsonify, session
+from flask import Blueprint, abort, request, jsonify, session
 from flask_login import login_required, current_user
 from models import db, InfrastructureChange, InfrastructureResource
 from services.rbac import require_permission, Permission, approver_required, user_is_admin, user_is_approver, user_active_org_ids
@@ -344,8 +344,12 @@ def execute_change(change_id):
     Execute an approved change.
 
     Saves rollback data before execution so the change can be reverted.
+
+    The row is locked (SELECT ... FOR UPDATE) until the final commit, so a double
+    click, or a retry after the browser gave up on a slow call, waits and then sees
+    the change already executed instead of running it a second time.
     """
-    change = InfrastructureChange.query.get_or_404(change_id)
+    change = _locked_change_or_404(change_id)
 
     if change.user_id != current_user.id and not _can_review(change, current_user):
         # Running someone else's approved change needs the same standing as
@@ -356,16 +360,17 @@ def execute_change(change_id):
         return jsonify({'error': f'Change must be approved before execution (current: {change.status})'}), 400
 
     try:
-        # Capture rollback data before execution and persist it immediately
-        # so it's not lost if execution fails or returns no_action
+        # Capture rollback data before execution. It is saved by whichever commit
+        # ends this request (success, failure or no_action); committing here would
+        # release the row lock before the change runs.
         rollback_data = _capture_rollback_data(change)
         change.rollback_data = rollback_data
-        db.session.commit()
 
         # Execute the change
         result = _execute_change(change)
 
         if result.get('status') == 'no_action':
+            db.session.commit()
             return jsonify({
                 'success': False,
                 'error': result.get('reason', 'Unsupported action/resource type — no action was taken'),
@@ -377,7 +382,7 @@ def execute_change(change_id):
         change.execution_result = result
 
         # Remove deleted/terminated resources from the sync list immediately
-        if change.action_type in ('delete', 'terminate', 'delete_security_group') and change.resource_id:
+        if change.action_type in _DELETE_ACTIONS and change.resource_id:
             _purge_resource_from_sync(change)
 
         db.session.commit()
@@ -393,8 +398,10 @@ def execute_change(change_id):
 
     except Exception as e:
         err_str = str(e).lower()
-        # If the resource no longer exists it was already deleted via chat — treat as executed
-        already_gone = any(k in err_str for k in (
+        # If a delete finds the resource gone, it was already deleted (likely via chat):
+        # treat as executed. Only for deletes: a "not found" from a stop, resize or rule
+        # change means nothing happened, and must not be reported as done.
+        already_gone = change.action_type in _DELETE_ACTIONS and any(k in err_str for k in (
             'does not exist', 'not found', 'invalidinstanceid', 'dbinstancenotfound',
             'nosuchbucket', 'notfound', 'resourcenotfound',
         ))
@@ -428,8 +435,8 @@ def execute_change(change_id):
 @changes_bp.route('/<int:change_id>/rollback', methods=['POST'])
 @login_required
 def rollback_change(change_id):
-    """Rollback an executed change using saved rollback data."""
-    change = InfrastructureChange.query.get_or_404(change_id)
+    """Rollback an executed change using saved rollback data. Each change rolls back once."""
+    change = _locked_change_or_404(change_id)
 
     if change.user_id == current_user.id:
         if not (_can_confirm_own(change, current_user) or user_is_admin(current_user)):
@@ -442,6 +449,9 @@ def rollback_change(change_id):
 
     if not change.rollback_data:
         return jsonify({'error': 'No rollback data available'}), 400
+
+    if (change.change_details or {}).get('rolled_back_by'):
+        return jsonify({'error': 'This change has already been rolled back'}), 400
 
     try:
         result = _execute_rollback(change)
@@ -465,6 +475,9 @@ def rollback_change(change_id):
             execution_result=result
         )
         db.session.add(rollback_change)
+        db.session.flush()
+        # Reassign (not mutate) so SQLAlchemy sees the JSON column change.
+        change.change_details = {**(change.change_details or {}), 'rolled_back_by': rollback_change.id}
         db.session.commit()
 
         _notify_change(rollback_change, 'rollback')
@@ -477,6 +490,18 @@ def rollback_change(change_id):
 
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
+
+
+_DELETE_ACTIONS = ('delete', 'terminate', 'delete_security_group')
+
+
+def _locked_change_or_404(change_id: int) -> InfrastructureChange:
+    """Load a change with a row lock held until the request's next commit (no-op on SQLite)."""
+    change = (InfrastructureChange.query.filter_by(id=change_id)
+              .populate_existing().with_for_update().first())
+    if change is None:
+        abort(404)
+    return change
 
 
 def _purge_resource_from_sync(change: InfrastructureChange) -> None:

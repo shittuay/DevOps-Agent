@@ -9,6 +9,7 @@ This document archives fixed issues and their solutions for reference. Most issu
 | Issue | Solution |
 |-------|----------|
 | 2026-11-30 (daily review): `/api-gateway/v1/agent` and `/v1/agent/stream` (the developer API's chat, Professional/Business only) raised `AttributeError: ChatMessage has no attribute created_at` on every request, before the agent ran; no test had ever called them. Behind that, they saved messages under an `api-...` conversation id that had no `Conversation` row (rejected by Postgres's foreign key) and accepted ids up to 68 characters for a 50-character column. They also ignored Sandbox Mode, and `/api/v1` conversations ignored it unless Learning was on too, so real tools ran for users who had turned sandbox on. Errors echoed `str(e)` to the caller. | `_api_conversation()` / `_api_history()` in `routes/api_gateway.py` (create the row, cap the id, refuse another user's id, order by `timestamp`); `_api_sandbox_context()` passes `sandbox_mode` and the sandbox prompt; `api/v1/conversations._learning_and_sandbox_context()` makes sandbox independent of learning; generic error text. Same column fix in `tasks/maintenance_tasks.py`; `GET /v1/conversations` used `Conversation.conversation_id` (it is `id`) and now counts real messages. Guard: `tests/test_review_2026_11_30.py`. |
+| 2026-12-16 (daily review): `/drift/api/baselines/capture`, `/drift/api/scan`, `/drift/api/baselines` POST/DELETE and `/drift/api/import/terraform` were gated by `@approver_required` (platform `approver`/`admin` role). New accounts are `user`, only a platform admin can grant `approver`, so the Drift page (linked from the chat menu) answered "Approver access required" to every customer clicking Capture or Scan on their own account. Separately, `src/tools/k8s_access._ca_file()` wrote EKS CA certs to a fixed folder under the shared temp dir and reused any file already there by name. | Drift routes use `@write_required` (all service calls already take `current_user.id`; viewers stay read-only). The CA cache now lives in a per-process `tempfile.mkdtemp()` directory (0700). Guard: `tests/test_review_2026_12_16.py`. Lesson: the platform approver role is for reviewing others' requests; gating self-service features on it silently disables them for customers. |
 | 2026-11-18 (daily review): the provider escape hatches `aws_api_read`, `azure_api_read` and `k8s_api_read` are low risk (no confirmation) and accepted any read-prefixed operation, so `aws_api_read('secretsmanager','get_secret_value')`, `ssm get_parameter` with `WithDecryption`, `ec2 get_password_data`, `ecr get_authorization_token`, `sts get_session_token`, `azure_api_read('storage','storage_accounts.list_keys')` and `k8s_api_read('core','read_namespaced_secret')` put live secrets into the chat, tool trace and model provider with no prompt, while the dedicated tools for the same data are high risk. Also: the login page said "N attempts remaining" only for real accounts, and three parallel reviews had each added the same `AI_ENDPOINTS` / `query_bigquery` line. | AWS and Azure reads refuse those operations by name (`_aws_read_discloses_secret`, `_azure_read_discloses_secret`); Kubernetes Secret reads come back with values `[REDACTED]` (names and key names kept, plus the `last-applied-configuration` annotation, which holds the values too). Failed logins all say "Invalid email/username or password". Duplicates removed. GCP's hatch already excludes Secret Manager's `access`. Guard: `tests/test_review_2026_11_18.py`. |
 | 2026-11-12 (daily review): MCP OAuth issued an auth code with no `code_challenge`, and `/mcp/oauth/token` checked the verifier only when a challenge was stored. A code obtained without PKCE (for example by a local app listening on a registered loopback redirect) could be exchanged by anyone holding it with any non-empty `code_verifier`; the built-in client's secret is published, so it was no protection either. `/token` also ignored a mismatched `redirect_uri`. | `/authorize` returns 400 unless `code_challenge_method=S256` and the challenge is 43 base64url chars, for every client; `/token` refuses a code stored without a challenge and a `redirect_uri` that differs from the stored one (`routes/mcp.py`). Claude.ai, Desktop and Code always send S256, so the connector flow is unchanged. Guard: `tests/test_mcp_oauth_pkce_required.py`. |
 | 2026-11-02 (iPhone app, first run): the 2FA code page ran off the right edge of the screen, cutting off the title, the "Signing in as" line and the code box. On iOS (WebKit) the centred `.container` (a flex item of `body`) took the code box's intrinsic width, which is wide because of the monospace font and letter spacing; Chromium at the same width fits, so desktop checks never showed it. | `min-width: 0` on `.container` and on `input`, plus `overflow-wrap: anywhere` on the heading and subtitle under 480px (`templates/verify_2fa.html`). Guard: `tests/test_2fa_page_phone_width.py`. Not reproduced in a WebKit engine here (only Chromium is installed); confirm on the simulator. |
@@ -189,6 +190,28 @@ This document archives fixed issues and their solutions for reference. Most issu
 | **Forgot-password timing side channel — response time leaked account existence via the email send (FIXED 2026-07-24)** | Flagged as a related residual in the entry above, then fixed the same day: `forgot_password()` already rendered the identical generic success message regardless of whether the account existed, but for an existing account it did a DB write (token persistence) plus a *synchronous* outbound call to the email provider (`email_service.send_email()` — a real HTTP request, up to a 10-second timeout for Brevo/SMTP) before responding; a nonexistent email just logged and returned immediately. That's a much larger, more network-variable timing gap than login's fixed bcrypt cost — easily distinguishable, and the dominant signal was response time, not error text. Fixed by extracting the token generation, DB write, and email send into `_dispatch_password_reset_email()`, dispatched via a background daemon thread (same pattern as `services/notification_service.py`'s async Slack dispatch: re-enter the Flask app context and re-query the user by id inside the thread rather than passing the live ORM object across the thread boundary, since SQLAlchemy sessions aren't safe to share across threads) — both branches now return in about the same, fast time regardless of whether an email actually gets sent. `/forgot-password` was already rate-limited (`@limiter.limit("5 per hour")`, matching `/signup`) — no gap there despite an initial mis-read of the decorator order in this file (route decorator first, `@limiter.limit` below it) that looked like a missing limit on first grep. Regression tests in `tests/test_auth.py::TestForgotPasswordTimingSideChannel` (6 tests) assert on the mechanism (background thread dispatched only for existing accounts; the request itself does no DB write; the dispatched closure's own logic — token gen, persistence, email call — verified separately by running it synchronously via a `_ImmediateThread` test double) rather than wall-clock timing; verified 4 of the 6 fail against the pre-fix code (the other 2 test invariants that were already true beforehand, e.g. identical success message, so they're expected to pass either way). **Testing gotcha hit while writing these:** asserting on an ORM object's attributes *after* a nested nested `with flask_app.app_context()` has popped can raise `DetachedInstanceError` or silently return stale identity-mapped data — capture plain values (like `user.id`) before entering the nested context, and call `db.session.expire_all()` before re-querying afterward to force a real re-read instead of trusting a possibly-stale identity map. |
 | **SSRF guard didn't validate redirect targets — validated-safe host could 302 straight to a blocked target (FIXED 2026-07-24)** | Flagged in the review above, investigated further: `assert_safe_url()` (`src/utils/network_safety.py`) only validates the URL you hand it — it has zero control over what happens next. Every call site then made the real request separately with `requests`' default `allow_redirects=True` (or, in `run_smoke_test`, explicitly `allow_redirects=True`), so a server that passed validation could 302 straight to `169.254.169.254` (or any other blocked target) and `requests` would silently follow it — redirect-following happens inside urllib3 with zero knowledge of this app's SSRF policy. Affected three different HTTP mechanisms across 7 files: raw `requests` calls (`notification_service.py`'s Slack/Teams webhooks — fully user-supplied, reused repeatedly; `monitoring_tools.py` Prometheus/Grafana; `sonarqube_tools.py`; `nexus_tools.py`; `cicd_tools.py`'s GitLab functions and `run_smoke_test`/`auto_rollback_deployment`; `api_gateway.py`'s outbound platform webhooks via a second, stricter validator `_is_safe_webhook_url`), the `python-jenkins` library's internally-wrapped `requests.Session` (`cicd_tools.py`'s Jenkins functions — no `allow_redirects` param exposed by the library), and native git/libcurl transport (`git_tools.py`'s `git_clone_repository` — `requests` isn't even involved). Most exploitable via `git_clone_repository`/webhook URLs, which are effectively attacker-controlled (a malicious chat user can just ask the agent to clone/notify a domain they own that resolves safely at validation time and 302s on the actual fetch — no DNS-timing tricks needed). Fixed: (1) new `safe_request()` (`network_safety.py`) — a drop-in for `requests.request/get/post/etc.` that validates every hop (initial URL + each `Location` target) via a pluggable `validator` (defaults to `assert_safe_url`; `api_gateway.py` passes an adapter around its stricter `_is_safe_webhook_url` so the redirect fix doesn't silently loosen its policy to allow RFC1918, which `assert_safe_url` deliberately permits for the internal-tool trust model), raises `UnsafeUrlError` instead of following anywhere unvalidated, caps the chain at 5 hops, and strips `Authorization`/`Cookie`/`Proxy-Authorization` (header or `auth=` tuple) on any cross-origin hop so a redirected base_url can't hand a live bearer token/API key to whatever responded with the redirect. All `requests`-based call sites swapped to it. (2) `cicd_tools.py`'s 4 Jenkins client-construction points now call `_disable_jenkins_redirects()`, which monkeypatches the constructed `jenkins.Jenkins` instance's `_session.resolve_redirects` to a no-op — the only lever available since the library exposes no `allow_redirects` param; a Jenkins response is now returned as the raw 3xx rather than silently followed. (3) `git_clone_repository` now passes `multi_options=['-c', 'http.followRedirects=false']` to `Repo.clone_from()` — `-c`/`--config` is normally in GitPython's `unsafe_git_clone_options` blocklist (arbitrary config-injection risk) and needs `allow_unsafe_options=True` to unlock, which is safe here only because the `multi_options` value is fixed and code-controlled, never derived from caller input (the function's only user-influenced kwargs are `branch`/`depth`, not config/upload-pack options). Regression tests: `tests/test_network_safety.py` (+13 tests covering redirect-following to a validated host, blocking a redirect to the metadata endpoint, redirect-chain length capping, cross-origin header/auth stripping, and the custom-validator parameter). **Deliberately not addressed in this pass:** DNS-rebinding (the IP `assert_safe_url` validates vs. the IP `requests`/git actually connects to a moment later) — closing that fully requires pinning the connection to the validated IP (a custom transport adapter), which carries more regression risk (TLS SNI/cert-hostname handling) and doesn't extend cleanly to the git/Jenkins paths; treated as a separate, lower-priority follow-up since it needs attacker-controlled DNS with a short TTL and precise timing, versus the redirect bypass this fix closes which needs nothing but an ordinary 302. |
 | **Shared `agent` singleton leaked per-request state across concurrent users (FIXED 2026-07-23)** | Flagged in the review above, investigated further: production runs a single gunicorn worker (`Procfile`: `--worker-class gevent --workers 1 --worker-connections 1000`), so the one `DevOpsAgent` instance (`app.py`'s global `agent`) is shared by every concurrent request in the process, and gevent's cooperative scheduling switches greenlets on every I/O wait — including the entire duration of a Claude/Kimi API call. `process_message_isolated`/`process_message_streaming` (`src/agent/core.py`) stored per-request state (`conversation`, `pending_download`, `_current_user_id`, `_tools_override`, `_trust_tool_results`, `_sandbox_mode`, `_current_conversation_id`, `_pending_approval`, `_last_tools_used`) as **plain instance attributes** with no real isolation — a declared `self._conversation_lock = threading.Lock()` was never acquired anywhere in the file. Concretely, if user A's request yielded on an Anthropic API call while user B's request ran on the same shared object, B's writes to any of those attributes were visible to (and could be overwritten by) A's request when it resumed — worst case, `_sandbox_mode` is read directly to gate real-vs-mocked tool execution (`core.py` ~lines 1360-1762), so a user running a "simulate deleting this RDS instance" sandbox request could have that flag flipped to `False` by an unrelated concurrent real request and have the delete **execute for real** against their own (correctly-isolated) credentials, with zero warning. Also possible: cross-user conversation-history leakage (`self.conversation` reassigned wholesale), wrong-user audit/tool-usage attribution (the `_current_user_id`/`_last_tools_used` race originally flagged), and misdelivered keypair/file downloads (`self.pending_download`). Fixed by converting all nine fields to `@property` descriptors backed by `self._local = threading.local()` (`_greenlet_local_property()` in `core.py`) instead of plain instance attributes — gunicorn's gevent worker monkey-patches `threading.local` to be greenlet-local, the same mechanism already relied on for per-user AWS/Azure/GCP credential isolation (`_set_cloud_user_context`), so this required zero changes to any of the dozens of existing `self.attr` read/write call sites; only `__init__` (create `self._local` before first use) and the dead lock declaration changed. Mutable defaults (`_last_tools_used`) use a `default_factory` so an unset thread/greenlet gets its own fresh list rather than a shared one it could contaminate by appending in place. Regression tests: `tests/test_agent_request_isolation.py` (5 tests using real OS threads + `threading.Event` handoffs to force deterministic interleaving; verified they fail against the pre-fix code — including reproducing the sandbox-bypass scenario exactly). **Lesson:** any object shared across requests under a gevent (or other cooperative-concurrency) worker needs per-request state to live in `threading.local()`-backed storage, not instance attributes — a "save original, restore in `finally`" pattern looks like proper isolation but does nothing to stop a *different* concurrent request from reading or overwriting the value while the first is waiting on I/O, which is the majority of any request's wall-clock time when it calls an LLM API. |
+
+## 2026-12-03: Rate limits and API-key allow-lists keyed on Cloudflare's address
+
+**Symptom (latent):** `request.remote_addr` behind Cloudflare is the edge that forwarded the request
+(nginx has no `real_ip` config and appends its peer to X-Forwarded-For; ProxyFix(x_for=1) takes that).
+`routes/workflows.py` already said so in a comment. Consequences: flask-limiter's default key put
+unrelated visitors in one bucket, so ten bad logins from anyone near you blocked your login for a
+minute; an API key with `allowed_ips` was refused from the customer's real address; login and
+security logs recorded Cloudflare addresses; `currency_detection` trusted the first
+X-Forwarded-For entry, which the client controls.
+
+**Fix:** `src/utils/client_ip.py`. `CF-Connecting-IP` is used only when the peer is inside
+Cloudflare's published ranges, so hitting the origin directly with a forged header changes nothing.
+Every former `request.remote_addr` caller now uses it. The range list was copied from
+https://www.cloudflare.com/ips/ (not re-fetched in this session: the sandbox could not reach it);
+if Cloudflare adds a range, set `TRUSTED_PROXY_CIDRS` or update the list. Configuring nginx
+`real_ip_header CF-Connecting-IP` would do the same at the proxy, but `ci.yml` doesn't deploy nginx
+config, so the app-side check is the one that ships.
+
+Same review: `/api/v1/health/detailed` (public) returned `str(e)` from the database driver, which
+names the host, user and port; `/api/v1/status` (public) returned total users and conversations.
+Both now log the detail and return status only.
 
 ## Verification Commands
 
@@ -4302,3 +4325,178 @@ restarted. Fix: pins back to 12.3.0 / 2.8.0 and the check back to 3.10. Lesson: 
 equal the server's Python is only a guard if it is moved *after* the server, never in the same PR
 as the bump. The upgrade itself is blocked on disk space (1.4 GB free; it needs the 1.4 GB old venv
 plus 700 MB).
+
+
+## 2026-12-01 scheduled review: last org owner, Stripe status, billing error text
+
+- **An org could end up with no owner.** `update_member_role` and `remove_member` only checked that
+  the *caller* was an owner, so the sole owner could demote or remove themselves. Nobody could then
+  use owner-only actions or transfer ownership. Now refused in the route and in
+  `MultiTenancyService` (`is_last_owner()`); promoting another member to owner first still works.
+- **`/api/stripe/status`** returned platform billing configuration (key prefix, base URL, which
+  price ids are set) to any signed-in user. Nothing in the app calls it; it is admin-only now.
+- **Exception text in billing responses.** Seven billing handlers (one of them,
+  `/api/subscription/tiers`, unauthenticated) and the global 500 handler's billing branch returned
+  `str(e)` to the browser, which can carry database or Stripe internals. They return a generic
+  message; the exception is still logged. The Stripe webhook's 400 on a bad signature still
+  returns the verification message (only Stripe calls it).
+- Guard: `tests/test_review_2026_12_01.py`.
+## 2026-12-06: SAML logins rejected by the CSRF hook; assertions replayable
+
+**Symptom (found by scheduled review, reproduced with CSRF on):** `POST /auth/sso/acs` with any
+`SAMLResponse` returned 303 to `/` with "Your session expired". The IdP's form POST carries no
+`csrf_token`, and `_enforce_csrf_on_form_submissions()` (added 2026-09-19) checks every
+form-encoded POST not explicitly exempt. Every SAML SSO login failed from then on. The suite
+missed it because `tests/conftest.py` sets `WTF_CSRF_ENABLED=False`.
+
+**Second issue:** nothing recorded used assertions, so a captured `SAMLResponse` (browser history,
+proxy or access logs) signed in again until `NotOnOrAfter`, and an assertion without one never
+expired.
+
+**Fix:** `csrf.exempt(saml_acs)` in `app.py`; `saml_service.claim_assertion()` inserts
+`SamlAssertionUse(organization_id, assertion_id)` under a unique constraint before provisioning,
+refusing duplicates and assertions with no ID or expiry. The admin dry-run (`test` RelayState)
+does not claim. Guard: `tests/test_saml_acs_route.py`.
+
+**Lesson:** any endpoint that receives a cross-site form POST from a third party (IdP, payment
+provider) must be csrf-exempt by view and tested with CSRF enabled.
+## 2026-12-11 scheduled review: change requests could run twice and roll back repeatedly
+
+`routes/changes.py`:
+- **Double execution.** `execute_change` read the row, committed `rollback_data`, then ran the
+  change. A second POST (double click, or the browser retrying after Cloudflare's ~100s cut-off
+  on a slow RDS/EC2 resize) still saw `approved` and ran it again. Fix: `_locked_change_or_404()`
+  takes a row lock and the first commit happens after the change has run, so the second request
+  waits and then gets "must be approved before execution (current: executed)".
+- **Fabricated success.** The `already_gone` branch treated any error containing "not found" /
+  "notfound" as "resource already deleted" and marked the change `executed`, purging it from the
+  sync list, for every action type. A stop, start or resize that failed with
+  `InvalidInstanceID.NotFound` was reported done. Now only for `_DELETE_ACTIONS`.
+- **Repeated rollback.** The original change stayed `executed` with its rollback data, so
+  Rollback could be pressed again and again (each resize rollback stops and restarts the
+  instance). The original now stores `change_details.rolled_back_by`; a second rollback is 400.
+Guard: `tests/test_change_execute_once.py`.
+## 2026-12-11: Claude models 4.6 -> 5.5, anthropic SDK 0.72.0 -> 2.20.0
+
+Professional now runs `claude-sonnet-5-5`, Business `claude-opus-5-5` (were 4.6). The SDK jump
+crosses two majors: 1.x moved the HTTP layer to `httpx2` and dropped the sampling arguments; 2.x
+switches the API version to `2026-10-21` (sampling parameters are a 400 on every model) and sends
+the key as `Authorization: Bearer` instead of `X-Api-Key`. Nothing in this app sits between it and
+`api.anthropic.com`, so the header change needs no work; a proxy that reads `X-Api-Key` would.
+
+What had to change, and why:
+- `core.py` sent `temperature: 0.7` on every Claude request. Both 5.5 models and the new API
+  version reject it, so it is gone; request building moved into `src/agent/claude_request.py`.
+- The 5.5 models always think, and thinking counts toward `max_tokens`, so the 4096 limit would
+  have truncated replies. Thinking models now get at least 32000 (both call sites stream).
+- `services/model_failover.py`'s Claude provider read `response.content[0].text`, which is a
+  thinking block on these models (and missing on a refusal); it now joins the text blocks. Its
+  default `claude-sonnet-4-20250514` was retired 2026-06-15, as was the `config_manager` default;
+  both are now `claude-sonnet-5-5`. `config/config.yaml`'s `claude-opus-4-5-20251101` (retires
+  2027-01-22) is now `claude-opus-5-5`.
+- Kept on Haiku 4.5 by owner decision: the guardrail pre-screen (needs forced `tool_choice`, a
+  400 on the 5.5 models), learning summaries, the provider health check and the Starter override.
+  The Starter override loses its `temperature: 0.7` (default 1.0 now), because the new API version
+  rejects it on every model.
+- `services/status_service.py`'s raw `/v1/models` probe still sends `anthropic-version:
+  2023-06-01`; the Models endpoint is unchanged on `2026-10-21`, so it was left alone.
+
+Pre-existing, unrelated failures on Windows: `test_initialize_agent_populates_config` (needs
+`ANTHROPIC_API_KEY`), `test_shell_scripts_parse` and `test_shared_setup_script_is_valid_shell`
+(`bash -n`). They fail the same way on `main` with the old SDK.
+
+## 2026-12-11: Approved EC2 terminate ran, but the approval never finished (owner had to confirm twice)
+
+The owner asked chat to terminate `i-09af962714b13f9bc` and confirmed. The instance **was**
+terminated (`mutation-pair ... reads=['gone','gone']`), but approval 29 never reached `executed`,
+so chat never got the result and asked again. A second confirm (approval 30) did the same.
+
+Cause, from `logs/agent.log`:
+1. `_audit_infrastructure_change` deleted the instance's `InfrastructureResource` row while a
+   `CostOptimization` row still referenced it: `ForeignKeyViolation
+   cost_optimizations_resource_id_fkey`. `SecurityFinding` and `Alert` have the same foreign key.
+2. Its `except` logged a warning **without rolling back**, so the shared session stayed in a failed
+   Postgres transaction.
+3. `approval_service._finish_run`'s next `commit()` raised `InFailedSqlTransaction`, and the
+   worker logged "Background run failed for approval 29". The row stayed `approved`.
+
+Fix: `DevOpsAgent._purge_synced_resource()` drops the resource's cost recommendations and clears
+`resource_id` on its findings and alerts before deleting the row, and the audit's `except` now
+calls `db.session.rollback()`. **Any helper that swallows a DB exception must roll back**, or it
+breaks the next commit made by whichever caller shares the session.
+
+Also fixed: `/api/approvals/count` (every page, every 30s) and `/api/approvals/<id>/status` (the
+chat card, every 4s) fell under the limiter's default `100 per hour` / `500 per day` per IP and
+went 429 for hours, so the badge and the card stopped updating. Both are `@limiter.exempt`.
+
+Guard: `tests/test_terminate_audit_fk.py`. SQLite doesn't enforce the foreign key, so the rollback
+test checks that the half-built audit row doesn't ride along on the caller's next commit.
+Approvals 29 and 30 were left at `approved` in the production database; they're harmless, but
+can be set to `executed` by hand.
+
+## 2026-12-11: EC2 workflows removed after the instance was terminated
+
+The site has run on the home PC since 2026-12-08 and the EC2 instance was terminated on
+2026-12-11. Five workflows and one CI job still targeted it over SSM and could only fail:
+`ci.yml`'s `deploy` job (already skipped by `DEPLOY_TARGET=home`), `deploy.yml`,
+`check-errors.yml`, `mcp-diagnose.yml`, `run-migration.yml` and `server-python.yml`. All were
+deleted. `server-python-check` stays: the home PC's venv is also Python 3.10.12, and
+`status-check` ("All Checks Passed", which the home updater waits for) is unchanged.
+`tests/test_home_deploy.py::test_ci_no_longer_deploys_to_ec2` fails if any comes back.
+Optional cleanup outside the repo: the `EC2_INSTANCE_ID`/`EC2_SSH_KEY` secrets, the
+`AWS_DEPLOY_ROLE_ARN`/`AWS_REGION`/`DEPLOY_TARGET` variables, and the AWS role
+`github-actions-deploy`.
+
+## 2026-12-12: Deleting an S3 object purged the bucket (scheduled review)
+
+`_audit_infrastructure_change` picks the resource id from the tool input (`bucket_name`,
+`cluster_name`, ...) and the type from the tool name, so `delete_s3_object` became "delete s3
+logs-1": the bucket was removed from `InfrastructureResource` (with its `CostOptimization` rows)
+and webhook subscribers got `resource.deleted` for it. Same for the S3 policy/tags/website/lifecycle/
+replication deletes and the EKS node group/Fargate profile/access entry/add-on deletes (type `eks`,
+id = cluster name). Pre-existing, but the 12-11 FK fix made the purge actually go through. Fix:
+`DevOpsAgent._PARTIAL_DELETE_TOOLS`; those still get an audit row with
+`change_details.parent_resource_id`, and skip the purge and the webhook. Guard:
+`tests/test_review_2026_12_12.py` (also pins every name in the set to a real tool).
+## 2026-12-13: Deleting one S3 object was audited as deleting the bucket
+
+**Found by:** scheduled code review (read of the 2026-12-11 audit/purge changes).
+
+**Symptom (by inspection):** `_audit_infrastructure_change` (`src/agent/core.py`) built the
+resource type from the first word of the tool name after the destructive prefix and the id from
+the first of `instance_id`/`bucket_name`/`cluster_name`/... present. `delete_s3_object(bucket_name,
+key)` therefore became type `s3`, id `<bucket>`: the bucket's `InfrastructureResource` row and its
+`CostOptimization` rows were purged (until the next sync), the `/changes` history said the bucket
+was deleted, and a `resource.deleted` webhook for the bucket went to the customer's endpoints.
+Same for the bucket policy/tags/website/lifecycle/replication deletes, `delete_rds_snapshot`
+(`rds`) and `delete_eks_node_group` (the cluster). The 2026-12-11 purge fix made the purge work
+for more types, so it widened this.
+
+**Fix:** `DevOpsAgent._INVENTORY_DELETE_TYPES` maps the slugs of whole-resource deletes to the
+type the sync stores; only those purge. Every other destructive tool is recorded under its full
+slug (`s3_object`, `rds_snapshot`), which never matches an inventory row. Replaces
+`_TWO_WORD_RESOURCE_TYPES`. Guard: `tests/test_review_2026_12_13.py`.
+
+## 2026-12-15: Approval worker started queued actions while stopping
+
+**Found by:** scheduled code review of #373 (approved actions run in a worker service).
+
+**Symptom (by inspection, reproduced in a test):** `services/approval_worker.Worker.serve()` ends
+with `ThreadPoolExecutor.shutdown(wait=True)`. Python's default (`cancel_futures=False`) still
+runs every submitted task, so when more runs were queued than `MAX_PARALLEL`, a SIGTERM from a
+deploy started new cloud actions during the stop, exactly the "killed mid-run" case the worker
+exists to prevent, if they outlasted `TimeoutStopSec=330`. Separately, the 30-minute recovery
+marked a queued-but-never-started run "may or may not have made the change", sending the user to
+check their account for a change that never happened.
+
+**Fix:** `shutdown(wait=True, cancel_futures=True)`; cancelled runs keep `run_queued_at` and no
+`run_started_at`, so the restarted worker, or the web process once the heartbeat is gone, picks
+them up. `_recover_interrupted_runs()` records `NEVER_STARTED_RESULT` for those rows in one
+conditional UPDATE that also sets `run_started_at`. Guard: `tests/test_approval_worker.py`.
+
+Follow-up (same day): the 2-minute stuck alert (`alert_stuck_runs`) also told the requester a
+run "may have been cut off" while it was still queued for the worker. Rows with `run_queued_at`
+set and `run_started_at` null now get "it hasn't started yet; nothing has been changed so far".
+The in-app + push code it shared in copy with `_notify_finished` is now `_notify_users()`.
+Guard: `tests/test_stuck_approval_alert.py::test_queued_run_not_yet_started_is_not_called_cut_off`.
+

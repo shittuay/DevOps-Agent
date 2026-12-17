@@ -1,6 +1,7 @@
 """
 Flask Web Interface for DevOps Agent with API Key Configuration and Authentication
 """
+from src.utils.client_ip import client_ip
 import hmac
 from html import escape as html_escape
 import os
@@ -381,8 +382,12 @@ from routes.organizations import organizations_bp
 app.register_blueprint(organizations_bp)
 
 # Register SSO (OIDC) authentication blueprint
-from routes.sso_auth import sso_auth_bp
+from routes.sso_auth import sso_auth_bp, saml_acs
 app.register_blueprint(sso_auth_bp)
+# The IdP posts the SAML response as a cross-site form with no CSRF token, so the
+# form-CSRF hook rejected every SAML login (303 "session expired"). The signed,
+# single-use assertion is what authenticates this POST.
+csrf.exempt(saml_acs)
 
 # Register Change Governance blueprint
 from routes.changes import changes_bp
@@ -629,7 +634,7 @@ def handle_csrf_error(e):
     from routes.auth import _is_safe_redirect
 
     security_logger.warning(
-        f"CSRF rejected: {request.method} {request.path} from {request.remote_addr} ({e.description})"
+        f"CSRF rejected: {request.method} {request.path} from {client_ip()} ({e.description})"
     )
     flash('Your session expired. Please refresh the page and try again.', 'error')
     referrer = request.referrer
@@ -675,10 +680,6 @@ def handle_exception(e):
             'error': 'Database is temporarily busy. Please try again in a moment.',
             'details': 'The system is processing another request. This usually resolves quickly.'
         }), 503
-
-    # For stripe/billing endpoints, show actual error for debugging
-    if request.path.startswith('/api/stripe') or request.path.startswith('/api/subscription') or request.path.startswith('/api/credits'):
-        return jsonify({'error': str(e), 'path': request.path}), 500
 
     # For other errors in API endpoints, return JSON
     if request.path.startswith('/api/') or request.path.startswith('/chat'):
@@ -2907,7 +2908,7 @@ def api_chat():
                     action='banner_shown',
                     resources_provided=resources,
                     user_country=country_code,
-                    user_ip=request.remote_addr,
+                    user_ip=client_ip(),
                     user_agent=request.headers.get('User-Agent', '')[:500],
                 )
                 db.session.add(crisis_incident)
@@ -3330,6 +3331,7 @@ def api_chat():
                             max_tools=model_config.max_tools,
                             trust_tool_results=model_config.trust_tool_results,
                             swarm_max_agents=_swarm_max_agents,
+                            conversation_id=conversation_id,
                         )
                     elif model_config.provider == 'anthropic':
                         resp = agent.process_message_isolated(
@@ -3342,6 +3344,7 @@ def api_chat():
                             sandbox_mode=sandbox_active,
                             max_tools=model_config.max_tools,
                             trust_tool_results=model_config.trust_tool_results,
+                            conversation_id=conversation_id,
                         )
                     else:
                         resp = _process_free_tier_chat(message, conversation_history, preferences_context)
@@ -3537,7 +3540,7 @@ def api_chat_stream():
                     action='banner_shown',
                     resources_provided=resources,
                     user_country=country_code,
-                    user_ip=request.remote_addr,
+                    user_ip=client_ip(),
                     user_agent=request.headers.get('User-Agent', '')[:500],
                 )
                 db.session.add(crisis_incident)
@@ -4346,6 +4349,8 @@ def sync_infrastructure():
     try:
         from tasks.cloud_tasks import sync_user_infrastructure_task
         task = sync_user_infrastructure_task.delay(current_user.id)
+        # Only the user who queued a sync may poll it (task ids are global).
+        session['sync_task_ids'] = (session.get('sync_task_ids') or [])[-9:] + [task.id]
         return jsonify({'task_id': task.id, 'status': 'queued'})
     except Exception as e:
         # Celery/Redis unavailable — run synchronously
@@ -4368,6 +4373,8 @@ def sync_infrastructure():
 @login_required
 def sync_status(task_id):
     """Poll the status of a queued infrastructure sync task."""
+    if task_id not in (session.get('sync_task_ids') or []):
+        return jsonify({'status': 'error', 'error': 'Unknown sync task'}), 404
     try:
         from celery_app import celery as _celery
         task = _celery.AsyncResult(task_id)
@@ -4385,11 +4392,13 @@ def sync_status(task_id):
                 'total_savings': result.get('total_savings', 0),
             })
         elif task.state == 'FAILURE':
-            return jsonify({'status': 'failed', 'error': str(task.result)})
+            app.logger.warning(f"Sync task {task_id} failed: {task.result}")
+            return jsonify({'status': 'failed', 'error': 'The sync failed. Try again shortly.'})
         else:
             return jsonify({'status': task.state.lower()})
     except Exception as e:
-        return jsonify({'status': 'error', 'error': str(e)}), 500
+        app.logger.error(f"Sync status lookup failed for {task_id}: {e}")
+        return jsonify({'status': 'error', 'error': 'Could not read the sync status.'}), 500
 
 
 @app.route('/api/dashboard/recommendations/<int:rec_id>/dismiss', methods=['POST'])
@@ -5458,12 +5467,37 @@ def search_user_memories():
     return jsonify({'results': results})
 
 
+def _running_version() -> str:
+    """Short commit of the code this process started from, or 'unknown'.
+
+    Read once: deploys (deploy/home/update.sh) pull and then restart, so the
+    commit can't change under a running process. Lets anyone confirm a fix is
+    live with curl instead of a shell on the server.
+    """
+    import subprocess
+    sha = os.environ.get('GIT_COMMIT', '').strip()
+    if not sha:
+        try:
+            sha = subprocess.run(
+                ['git', 'rev-parse', '--short=7', 'HEAD'],
+                cwd=os.path.dirname(os.path.abspath(__file__)),
+                capture_output=True, text=True, timeout=5,
+            ).stdout.strip()
+        except Exception:
+            sha = ''
+    return sha[:7] or 'unknown'
+
+
+_RUNNING_VERSION = _running_version()
+
+
 @app.route('/health', methods=['GET'])
 def health():
     """Health check endpoint."""
     return jsonify({
         'status': 'healthy',
         'timestamp': datetime.now().isoformat(),
+        'version': _RUNNING_VERSION,
     })
 
 
@@ -5485,7 +5519,7 @@ def init_database():
     body = request.get_json(silent=True) or {}
     provided_token = request.headers.get('X-Init-Secret') or body.get('secret')
     if not provided_token or not hmac.compare_digest(str(provided_token), init_secret):
-        security_logger.warning(f"Unauthorized database initialization attempt from {request.remote_addr}")
+        security_logger.warning(f"Unauthorized database initialization attempt from {client_ip()}")
         return jsonify({'error': 'Unauthorized'}), 403
 
     try:

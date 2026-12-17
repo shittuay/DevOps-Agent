@@ -363,6 +363,8 @@ def send_message(conversation_id):
 
     preferences_context = prefs.get_context_for_prompt() if prefs else None
     preferences_context, sandbox_active = _learning_and_sandbox_context(prefs, preferences_context)
+    from services.agent_preferences import agent_preferences
+    preferences_context, sandbox_active = agent_preferences(prefs)
 
     try:
         from services.memory_service import get_context_for_conversation
@@ -572,6 +574,8 @@ def api_v1_chat_stream():
     # Preferences
     preferences_context = prefs.get_context_for_prompt() if prefs else None
     preferences_context, sandbox_active = _learning_and_sandbox_context(prefs, preferences_context)
+    from services.agent_preferences import agent_preferences
+    preferences_context, sandbox_active = agent_preferences(prefs)
 
     # Build trial context for free-tier users
     trial_context = None
