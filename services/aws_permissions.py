@@ -20,6 +20,7 @@ import json
 import logging
 import re
 import time
+from datetime import timedelta
 from typing import Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
@@ -45,8 +46,21 @@ _CODE = re.compile(r'An error occurred \((\w+)\)')
 # owner can still add them by hand (option A) after seeing a warning.
 SENSITIVE_PREFIXES = ('iam:', 'organizations:', 'sts:', 'account:', 'kms:', 'billing:',
                       'aws-portal:', 'sso:', 'identitystore:')
-SENSITIVE_ACTIONS = {'secretsmanager:GetSecretValue', 'ssm:GetParameter', 'ssm:GetParameters',
-                     'ssm:GetParametersByPath', 'lambda:GetFunction', 's3:GetObject'}
+# Reads that hand back a live credential or secret value. The CloudFormation template
+# denies exactly these on every access level (scripts/build_cf_template.py imports this
+# set, so the AWS-side deny and this check can't drift apart). BatchGetSecretValue,
+# GetPasswordData and the Redshift credential calls were missing from both until the
+# 2026-10-22 review; at the Manage level BatchGetSecretValue was reachable through
+# aws_api_read with no approval.
+CREDENTIAL_VALUE_ACTIONS = frozenset({
+    'secretsmanager:GetSecretValue', 'secretsmanager:BatchGetSecretValue',
+    'ssm:GetParameter', 'ssm:GetParameters', 'ssm:GetParametersByPath', 'ssm:GetParameterHistory',
+    'ec2:GetPasswordData',
+    'redshift:GetClusterCredentials', 'redshift:GetClusterCredentialsWithIAM',
+    'redshift-serverless:GetCredentials',
+})
+# Data reads are sensitive to self-grant too, but stay allowed at the Manage level.
+SENSITIVE_ACTIONS = CREDENTIAL_VALUE_ACTIONS | {'lambda:GetFunction', 's3:GetObject'}
 
 # Tool category (src/agent/tool_selection.py) -> IAM service prefix, used only when
 # AWS's message doesn't name the action itself.
@@ -220,8 +234,13 @@ def describe(req_input: Dict) -> str:
     extra = [a for a in policy_actions(req_input.get('policy')) if a != action]
     also = (f" It also covers this service's other list and describe reads ({', '.join(extra)}), "
             "so you aren't asked again for each one." if extra else '')
-    level = (" Tip: with the CloudFormation access level 'Read' or 'Manage', DevOps Agent can "
-             "already read or manage every AWS service, so this rarely comes up.")
+    if _is_write_action(action):
+        level = (" Tip: the 'Read' access level only looks at your account. To let DevOps Agent "
+                 "create and change things without a request each time, switch your AWS "
+                 "connection to the 'Manage' access level.")
+    else:
+        level = (" Tip: the 'Read' access level already covers reading every AWS service, "
+                 "so switching to it avoids requests like this one.")
     return (f"AWS refused {tool}: the account is missing {action}. To finish what was asked, "
             f"allow {action} on {req_input['resource']}.{also} {how}{warn}{level}")
 
@@ -243,10 +262,56 @@ def file_request(user_id: int, conversation_id: Optional[str], tool_name: str,
                           conversation_id=conversation_id)
 
 
+_READ_VERBS = ('List', 'Describe', 'Get', 'BatchGet')
+HINT_AFTER_WRITE_DENIALS = 2
+HINT_WINDOW = timedelta(hours=6)
+
+MANAGE_ACCESS_HINT = (
+    "The account owner has now been asked for {count} separate write permissions ({actions}). "
+    "Stop the one-at-a-time requests and tell them the one-step fix: their DevOps Agent role is "
+    "on a read-only access level. Switching the CloudFormation stack to the 'Manage' access level "
+    "lets DevOps Agent create, change and delete resources in every AWS service, including "
+    "iam:PassRole to AWS services (IAM itself stays read-only, so creating a new IAM role still "
+    "needs its own permission). Console: CloudFormation > the DevOps Agent stack > Update > "
+    "Replace current template with "
+    "https://devopsagent-cf-templates.s3.amazonaws.com/devops-agent-role.json > set PolicyLevel "
+    "to Manage > Submit. CLI: aws cloudformation update-stack --stack-name YOUR_STACK_NAME "
+    "--template-url https://devopsagent-cf-templates.s3.amazonaws.com/devops-agent-role.json "
+    "--parameters ParameterKey=ExternalId,UsePreviousValue=true "
+    "ParameterKey=PolicyLevel,ParameterValue=Manage ParameterKey=RoleName,UsePreviousValue=true "
+    "--capabilities CAPABILITY_NAMED_IAM. Never write IAM policies yourself with guessed resource "
+    "ARNs; use the policy in the permission request."
+)
+
+
+def _is_write_action(action: Optional[str]) -> bool:
+    verb = (action or '').split(':', 1)[-1]
+    return bool(verb) and not verb.startswith(_READ_VERBS)
+
+
+def access_level_hint(user_id: int) -> Optional[str]:
+    """The Manage-access suggestion once a user has hit several missing write permissions.
+
+    A read-level role refuses every create, so one task (an EKS cluster) became seven
+    separate requests in a row, each needing the owner to edit IAM by hand (2026-10-19).
+    """
+    from models import ApprovalRequest
+    from src.utils.timeutils import utcnow
+    rows = ApprovalRequest.query.filter(
+        ApprovalRequest.requester_id == user_id,
+        ApprovalRequest.tool_name == PERMISSION_TOOL,
+        ApprovalRequest.created_at >= utcnow() - HINT_WINDOW,
+    ).all()
+    actions = sorted({a for a in ((r.tool_input or {}).get('action') for r in rows) if _is_write_action(a)})
+    if len(actions) < HINT_AFTER_WRITE_DENIALS:
+        return None
+    return MANAGE_ACCESS_HINT.format(count=len(actions), actions=', '.join(actions))
+
+
 def model_note(req) -> Dict[str, Any]:
     """What the agent sees in place of the bare AccessDenied."""
     ti = req.tool_input or {}
-    return {
+    note = {
         'permission_request_id': req.id,
         'missing_permission': ti.get('action'),
         'policy': ti.get('policy'),
@@ -257,6 +322,10 @@ def model_note(req) -> Dict[str, Any]:
             "you will retry automatically. Do not try other tools to get around the missing permission."
         ),
     }
+    hint = access_level_hint(req.requester_id)
+    if hint:
+        note['access_level_hint'] = hint
+    return note
 
 
 def _put_self_policy(user_id: int, principal: Dict, policy: Dict) -> None:
@@ -321,6 +390,9 @@ def execute_grant(req, run_tool) -> Dict[str, Any]:
                                    ti.get('original_input') or {}, retry, category_of(ti['original_tool']))
             if new_req is not None:
                 follow_up = {'permission_request_id': new_req.id, 'missing_permission': nxt['action']}
+                hint = access_level_hint(req.requester_id)
+                if hint:
+                    follow_up['access_level_hint'] = hint
     return {
         'success': not still_denied and bool(isinstance(retry, dict) and retry.get('success', True)),
         'permission': ti.get('action'),

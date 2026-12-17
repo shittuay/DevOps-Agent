@@ -1,6 +1,9 @@
 """
 Flask Web Interface for DevOps Agent with API Key Configuration and Authentication
 """
+from src.utils.client_ip import client_ip
+import hmac
+from html import escape as html_escape
 import os
 import sys
 
@@ -133,6 +136,15 @@ CHAT_MAX_TURN_SECONDS = int(os.environ.get('CHAT_MAX_TURN_SECONDS', '840'))
 # so the UI can warn the user before they spend their next credit (Execution
 # Integrity rule 5). The existing one-time email fires only at exactly 5.
 LOW_CREDIT_THRESHOLD = 5
+
+
+def _cloud_limit_error(limit):
+    """403 body for the cloud-account limit; no upgrade link inside the iPhone app."""
+    from services.app_client import is_ios_app
+    if is_ios_app():
+        return {'error': f'Cloud account limit reached ({limit}).'}
+    return {'error': f'Cloud account limit reached ({limit}). Upgrade your plan for more.',
+            'upgrade_url': '/billing'}
 
 
 def _low_credit_warning(credits_remaining):
@@ -370,8 +382,12 @@ from routes.organizations import organizations_bp
 app.register_blueprint(organizations_bp)
 
 # Register SSO (OIDC) authentication blueprint
-from routes.sso_auth import sso_auth_bp
+from routes.sso_auth import sso_auth_bp, saml_acs
 app.register_blueprint(sso_auth_bp)
+# The IdP posts the SAML response as a cross-site form with no CSRF token, so the
+# form-CSRF hook rejected every SAML login (303 "session expired"). The signed,
+# single-use assertion is what authenticates this POST.
+csrf.exempt(saml_acs)
 
 # Register Change Governance blueprint
 from routes.changes import changes_bp
@@ -398,6 +414,10 @@ app.register_blueprint(skills_bp)
 
 from routes.integrations import integrations_bp
 app.register_blueprint(integrations_bp)
+from routes.push import push_bp
+app.register_blueprint(push_bp)
+from routes.ai_consent import ai_consent_bp
+app.register_blueprint(ai_consent_bp)
 
 # Load built-in skills at import time — gunicorn never runs the __main__ block,
 # so loading there left the Skills feature empty in production. Passing `app`
@@ -481,6 +501,30 @@ status_service.set_email_service(email_service)
 from services.rbac import RBACContext, get_user_role, user_has_permission, Permission
 from services.rbac import admin_required as _admin_required
 
+from services.app_client import blocked_in_app as _blocked_in_app, is_ios_app as _is_ios_app
+
+
+@app.context_processor
+def inject_app_client():
+    """`ios_app` is true inside the iPhone app, which shows no prices or billing."""
+    return {'ios_app': _is_ios_app()}
+
+
+@app.before_request
+def _no_billing_in_ios_app():
+    if _is_ios_app() and _blocked_in_app(request.path):
+        if request.path.startswith('/api/'):
+            return jsonify({'error': 'not_available_in_app'}), 404
+        return redirect('/settings')
+
+
+@app.before_request
+def _ai_consent_in_ios_app():
+    """In the iPhone app, nothing goes to an AI provider until the user has said yes."""
+    from services.ai_consent import consent_required_response
+    return consent_required_response()
+
+
 @app.context_processor
 def inject_rbac():
     """Inject RBAC context into all templates."""
@@ -525,6 +569,13 @@ def ensure_clean_transaction():
 def handle_rate_limit(e):
     """Return a clean 429 response instead of letting it bubble up as 500."""
     limit = getattr(e, 'description', str(e))
+    if request.path.startswith('/api/chat'):
+        retry_after = _rate_limit_retry_after()
+        resp = jsonify({'error': _chat_rate_limit_message(limit, retry_after),
+                        'rate_limited': True, 'retry_after': retry_after})
+        if retry_after:
+            resp.headers['Retry-After'] = str(retry_after)
+        return resp, 429
     if request.path.startswith('/api/') or request.path.startswith('/chat'):
         return jsonify({'error': f'Rate limit exceeded. {limit}'}), 429
     # Both branches must carry the status explicitly: render_template() alone
@@ -533,6 +584,31 @@ def handle_rate_limit(e):
     if _template_exists('429.html'):
         return render_template('429.html', limit=limit), 429
     return f'<h1>429 Too Many Requests</h1><p>{limit}</p>', 429
+
+
+def _rate_limit_retry_after():
+    """Seconds until the breached limit's window resets, or None if unknown."""
+    try:
+        import time
+        from extensions import limiter as _limiter
+        current = _limiter.current_limit
+        if current is not None:
+            return max(1, int(current.reset_at - time.time()))
+    except Exception:
+        pass
+    return None
+
+
+def _chat_rate_limit_message(limit, retry_after):
+    """Plain words for a chat user who hit their plan's message limit.
+
+    A bare "Rate limit exceeded. 10 per 1 hour" read like a crash (2026-10-19).
+    """
+    count = str(limit).split(' per ')[0].strip()
+    when = (f"in about {max(1, round(retry_after / 60))} minute(s)" if retry_after
+            else "later this hour")
+    return (f"You've reached your plan's limit of {count} messages per hour. "
+            f"You can send more {when}. Paid plans allow more messages per hour (see Billing).")
 
 
 def _template_exists(name):
@@ -558,7 +634,7 @@ def handle_csrf_error(e):
     from routes.auth import _is_safe_redirect
 
     security_logger.warning(
-        f"CSRF rejected: {request.method} {request.path} from {request.remote_addr} ({e.description})"
+        f"CSRF rejected: {request.method} {request.path} from {client_ip()} ({e.description})"
     )
     flash('Your session expired. Please refresh the page and try again.', 'error')
     referrer = request.referrer
@@ -604,10 +680,6 @@ def handle_exception(e):
             'error': 'Database is temporarily busy. Please try again in a moment.',
             'details': 'The system is processing another request. This usually resolves quickly.'
         }), 503
-
-    # For stripe/billing endpoints, show actual error for debugging
-    if request.path.startswith('/api/stripe') or request.path.startswith('/api/subscription') or request.path.startswith('/api/credits'):
-        return jsonify({'error': str(e), 'path': request.path}), 500
 
     # For other errors in API endpoints, return JSON
     if request.path.startswith('/api/') or request.path.startswith('/chat'):
@@ -1098,8 +1170,12 @@ def initialize_agent():
         # Create agent
         agent = DevOpsAgent(config_manager)
 
-        # Register tools
-        agent.register_tools_from_module(command_tools)
+        # Register tools. Host-local modules act on this server, not the
+        # user's cloud account, so they need an explicit self-hosted opt-in.
+        from src.tools.host_local import host_tools_enabled
+        host_tools = host_tools_enabled()
+        if host_tools:
+            agent.register_tools_from_module(command_tools)
         agent.register_tools_from_module(verification_tools)  # http_check / tcp_check — always available
         if config_manager.aws_enabled:
             agent.register_tools_from_module(aws_tools)
@@ -1108,14 +1184,16 @@ def initialize_agent():
         agent.register_tools_from_module(azure_tools)
         if config_manager.k8s_enabled:
             agent.register_tools_from_module(kubernetes_tools)
-        agent.register_tools_from_module(git_tools)
+        if host_tools:
+            agent.register_tools_from_module(git_tools)
         agent.register_tools_from_module(github_tools)
-        agent.register_tools_from_module(docker_tools)
+        if host_tools:
+            agent.register_tools_from_module(docker_tools)
         if config_manager.jenkins_enabled or config_manager.github_enabled:
             agent.register_tools_from_module(cicd_tools)
 
         # Register Terraform tools if enabled
-        if config_manager.get('terraform.enabled', True):
+        if host_tools and config_manager.get('terraform.enabled', True):
             agent.register_tools_from_module(terraform_tools)
             logger.info("Terraform tools enabled")
 
@@ -1125,7 +1203,7 @@ def initialize_agent():
             logger.info("Monitoring tools enabled (Prometheus, Grafana, Datadog)")
 
         # Register Ansible tools if enabled
-        if config_manager.get('ansible.enabled', True):
+        if host_tools and config_manager.get('ansible.enabled', True):
             agent.register_tools_from_module(ansible_tools)
             logger.info("Ansible tools enabled")
 
@@ -1569,6 +1647,8 @@ def _track_conversion(user_id: int, event_type: str, metadata: dict = None) -> N
 def index():
     """Show landing page for unauthenticated users, chat for authenticated."""
     if not current_user.is_authenticated:
+        if _is_ios_app():
+            return redirect(url_for('auth.login'))  # the landing page shows prices
         return render_template('landing.html')
     return redirect(url_for('chat'))
 
@@ -1950,7 +2030,7 @@ def email_unsubscribe():
     if user:
         user.email_opt_out = True
         db.session.commit()
-    return '<html><body style="background:#0f1117;color:#e2e8f0;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center"><h2>Unsubscribed</h2><p style="color:#94a3b8">You will no longer receive onboarding or weekly digest emails from DevOps Agent. Budget alerts you set up are not affected.</p></div></body></html>'
+    return '<html><body style="background:#0f1117;color:#e2e8f0;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center"><h2>Unsubscribed</h2><p style="color:#94a3b8">You will no longer receive tips or weekly summary emails from DevOps Agent. Account emails, such as sign-in codes, billing notices and budget alerts you set up, still arrive. Budget alerts you set up are not affected.</p></div></body></html>'
 
 
 @app.route('/api/status/health')
@@ -2067,7 +2147,7 @@ def aws_config():
     if not existing:
         allowed, current, limit = check_resource_limit(current_user.id, 'cloud_accounts')
         if not allowed:
-            return jsonify({'error': f'Cloud account limit reached ({limit}). Upgrade your plan for more.', 'upgrade_url': '/billing'}), 403
+            return jsonify(_cloud_limit_error(limit)), 403
 
     try:
         data = request.get_json() or {}
@@ -2232,7 +2312,7 @@ def azure_config():
     if not existing:
         allowed, current, limit = check_resource_limit(current_user.id, 'cloud_accounts')
         if not allowed:
-            return jsonify({'error': f'Cloud account limit reached ({limit}). Upgrade your plan for more.', 'upgrade_url': '/billing'}), 403
+            return jsonify(_cloud_limit_error(limit)), 403
 
     try:
         data = request.get_json() or {}
@@ -2302,7 +2382,7 @@ def gcp_config():
     if not existing:
         allowed, current, limit = check_resource_limit(current_user.id, 'cloud_accounts')
         if not allowed:
-            return jsonify({'error': f'Cloud account limit reached ({limit}). Upgrade your plan for more.', 'upgrade_url': '/billing'}), 403
+            return jsonify(_cloud_limit_error(limit)), 403
 
     try:
         data = request.get_json() or {}
@@ -2584,10 +2664,12 @@ def manage_budget_alert(alert_id):
 from services.chat_service import (
     FREE_TIER_SYSTEM_PROMPT,
     is_anthropic_error as _is_anthropic_error,
+    fallback_failure_message as _fallback_failure_message,
     process_free_tier_chat as _process_free_tier_chat,
     stream_free_tier_chat as _stream_free_tier_chat,
     generate_upgrade_pitch as _generate_upgrade_pitch,
     ensure_non_empty_response as _ensure_non_empty_response,
+    groq_fallback_model_config as _groq_fallback_model_config,
 )
 
 
@@ -2627,6 +2709,7 @@ def reset_streaming_locks():
 
 @app.route('/api/run-migration', methods=['POST'])
 @login_required
+@_admin_required
 def run_db_migration():
     """Run schema migration: creates missing tables and adds missing columns. Safe to re-run."""
     from sqlalchemy import inspect as _inspect, text as _text
@@ -2825,7 +2908,7 @@ def api_chat():
                     action='banner_shown',
                     resources_provided=resources,
                     user_country=country_code,
-                    user_ip=request.remote_addr,
+                    user_ip=client_ip(),
                     user_agent=request.headers.get('User-Agent', '')[:500],
                 )
                 db.session.add(crisis_incident)
@@ -2887,13 +2970,15 @@ def api_chat():
                 db.session.commit()
                 # Free-tier exhausted: return upgrade pitch as a normal response
                 return jsonify({
-                    'response': _generate_upgrade_pitch(subscription.current_period_end),
+                    'response': _generate_upgrade_pitch(subscription.current_period_end, in_app=_is_ios_app()),
                     'credits_remaining': 0,
                     'trial_ended': True,
                 })
             return jsonify({
                 'error': 'insufficient_credits',
-                'message': 'You have run out of credits. Please upgrade your plan or purchase more credits.',
+                'message': ('You have used this month\'s credits. They refill at the start of your next billing period.'
+                            if _is_ios_app() else
+                            'You have run out of credits. Please upgrade your plan or purchase more credits.'),
                 'credits_remaining': 0,
                 'tier': subscription.tier.to_dict() if subscription.tier else None
             }), 402  # Payment Required
@@ -2995,20 +3080,13 @@ def api_chat():
         if _cred_ctx:
             preferences_context = (preferences_context or '') + '\n\n' + _cred_ctx
 
-        # Build trial context for free-tier users
-        trial_context = None
-        if tier_name == 'free':
-            credits_left = CreditService.balance(current_user.id)
-            trial_context = (
-                f"PLAN CONTEXT: This user is on the Free plan with {credits_left} of their 20 monthly credits left; they refill each month. "
-                "They are experiencing the full DevOps agent with real tool execution. "
-            )
-            if credits_left <= 5:
-                trial_context += (
-                    "Their credits are running low. Naturally weave in a brief mention that they can "
-                    "upgrade to the Starter plan ($29/month) for 200 credits a month, or wait for next month's refill. "
-                    "Do NOT make this the focus -- still answer their question fully first."
-                )
+        # Plan context for the prompt (no upsell inside the iPhone app)
+        from services.app_client import is_ios_app, plan_context
+        trial_context = plan_context(
+            tier_name,
+            CreditService.balance(current_user.id) if tier_name == 'free' else 0,
+            is_ios_app(),
+        )
 
         # Inject mode prompt. Tool narrowing is NOT done here: passing a
         # tools_override (even a full-list one) makes core._maybe_select_tools
@@ -3090,14 +3168,10 @@ def api_chat():
             _primary_error_snippet = response[:120] if response else ''
             if _model.provider in ('anthropic', 'kimi') and _is_anthropic_error(response):
                 try:
-                    from services.model_router import ModelConfig
                     response = _process_free_tier_chat(message, conversation_history, preferences_context)
                     fallback_note = "Claude" if _model.provider == 'anthropic' else "Kimi"
                     response += f"\n\n---\n*Note: {fallback_note} is temporarily unavailable (`{_primary_error_snippet}`). This response was generated by Llama 3.3 (Groq) without tool execution. Your cloud operations will resume when the primary model is back online.*"
-                    _model = ModelConfig(
-                        provider='groq', model='llama-3.3-70b-versatile',
-                        display_name='Llama 3.3 70B (Fallback)', supports_tools=False,
-                    )
+                    _model = _groq_fallback_model_config()
                     success = True
                     error_msg = None
                 except Exception:
@@ -3225,6 +3299,11 @@ def api_chat():
                 response_data['download_url'] = download_url
                 response_data['download_filename'] = download_storage[download_token]['filename']
 
+            # Risky actions filed for approval this turn: the page shows a confirm card
+            # for each, as the streaming path does with its approval_required event.
+            if _agent_result.get('approvals'):
+                response_data['approvals'] = _agent_result['approvals']
+
             return response_data
 
         def _run_agent_call():
@@ -3252,6 +3331,7 @@ def api_chat():
                             max_tools=model_config.max_tools,
                             trust_tool_results=model_config.trust_tool_results,
                             swarm_max_agents=_swarm_max_agents,
+                            conversation_id=conversation_id,
                         )
                     elif model_config.provider == 'anthropic':
                         resp = agent.process_message_isolated(
@@ -3264,6 +3344,7 @@ def api_chat():
                             sandbox_mode=sandbox_active,
                             max_tools=model_config.max_tools,
                             trust_tool_results=model_config.trust_tool_results,
+                            conversation_id=conversation_id,
                         )
                     else:
                         resp = _process_free_tier_chat(message, conversation_history, preferences_context)
@@ -3295,6 +3376,10 @@ def api_chat():
                 agent.pending_download = None
             except Exception:
                 _agent_result['pending_download'] = None
+            try:
+                _agent_result['approvals'] = list(getattr(agent, '_filed_approvals', []) or [])
+            except Exception:
+                _agent_result['approvals'] = []
 
             # Persist the turn from this thread as well, so it survives the
             # client disconnecting or the response being closed out early by
@@ -3455,7 +3540,7 @@ def api_chat_stream():
                     action='banner_shown',
                     resources_provided=resources,
                     user_country=country_code,
-                    user_ip=request.remote_addr,
+                    user_ip=client_ip(),
                     user_agent=request.headers.get('User-Agent', '')[:500],
                 )
                 db.session.add(crisis_incident)
@@ -3509,7 +3594,7 @@ def api_chat_stream():
             if tier_name == 'free':
                 # Free-tier exhausted: stream the upgrade pitch as SSE
                 import json as _json_stream
-                pitch = _generate_upgrade_pitch(subscription.current_period_end)
+                pitch = _generate_upgrade_pitch(subscription.current_period_end, in_app=_is_ios_app())
                 def generate_pitch():
                     yield f"data: {_json_stream.dumps({'type': 'chunk', 'content': pitch})}\n\n"
                     yield f"data: {_json_stream.dumps({'type': 'done', 'credits_remaining': 0, 'trial_ended': True})}\n\n"
@@ -3663,21 +3748,11 @@ def api_chat_stream():
         if _cred_ctx:
             preferences_context = (preferences_context or '') + '\n\n' + _cred_ctx
 
-        # Build trial context for free-tier users
+        # Plan context for the prompt (no upsell inside the iPhone app)
         uid = current_user.id
-        trial_context = None
-        if tier_name == 'free':
-            credits_left = CreditService.balance(uid)
-            trial_context = (
-                f"PLAN CONTEXT: This user is on the Free plan with {credits_left} of their 20 monthly credits left; they refill each month. "
-                "They are experiencing the full DevOps agent with real tool execution. "
-            )
-            if credits_left <= 5:
-                trial_context += (
-                    "Their credits are running low. Naturally weave in a brief mention that they can "
-                    "upgrade to the Starter plan ($29/month) for 200 credits a month, or wait for next month's refill. "
-                    "Do NOT make this the focus -- still answer their question fully first."
-                )
+        from services.app_client import is_ios_app, plan_context
+        trial_context = plan_context(
+            tier_name, CreditService.balance(uid) if tier_name == 'free' else 0, is_ios_app())
 
         # Inject mode prompt. Tool narrowing happens inside the agent via
         # max_tools — see the matching comment on the non-streaming path above.
@@ -3708,20 +3783,20 @@ def api_chat_stream():
         sb = sandbox_active
         _stream_max_tools = model_config.max_tools
         _stream_trust = model_config.trust_tool_results
+        # Read prefs here: inside generate() the request session is gone and
+        # touching the ORM object raises DetachedInstanceError.
+        _stream_swarm_agents = _swarm_agents_for(model_config, prefs, sandbox_active)
 
         db.session.commit()
 
         def generate():
             import json as _json
-            from services.model_router import ModelConfig as _ModelConfig
             import logging as _logging
             _log = _logging.getLogger('stream_debug')
-            _groq_fallback_mc = _ModelConfig(
-                provider='groq', model='llama-3.3-70b-versatile',
-                display_name='Llama 3.3 70B (Fallback)', supports_tools=False,
-            )
+            _groq_fallback_mc = _groq_fallback_model_config()
             full_response = []
             actual_mc = mc
+            _primary_error = ''
             from services.secret_detector import StreamingRedactor
             _secret_redactor = StreamingRedactor()
 
@@ -3758,7 +3833,7 @@ def api_chat_stream():
                             provider=_provider_arg,
                             max_tools=_stream_max_tools,
                             trust_tool_results=_stream_trust,
-                            swarm_max_agents=_swarm_agents_for(mc, prefs, sb),
+                            swarm_max_agents=_stream_swarm_agents,
                         )
                         # Collect initial chunks to detect agent-swallowed errors
                         # The agent catches Anthropic exceptions and yields error text
@@ -3775,6 +3850,9 @@ def api_chat_stream():
                             combined = ''.join(initial_buf)
                             if _is_anthropic_error(combined):
                                 actual_mc = _groq_fallback_mc
+                                _primary_error = combined
+                                app.logger.warning('Chat: %s failed, using the backup model: %s',
+                                                   mc.provider, redact_secrets(combined)[:300])
                                 stream_source = _stream_free_tier_chat(msg_text, conversation_history, preferences_context)
                                 _buf_exhausted = False
                                 break
@@ -3805,6 +3883,9 @@ def api_chat_stream():
                             combined = ''.join(initial_buf)
                             if _is_anthropic_error(combined):
                                 actual_mc = _groq_fallback_mc
+                                _primary_error = combined
+                                app.logger.warning('Chat: %s failed, using the backup model: %s',
+                                                   mc.provider, redact_secrets(combined)[:300])
                                 stream_source = _stream_free_tier_chat(msg_text, conversation_history, preferences_context)
                             else:
                                 for buf_chunk in initial_buf:
@@ -3813,9 +3894,12 @@ def api_chat_stream():
                                     if _safe:
                                         yield f"data: {_json.dumps({'type': 'chunk', 'content': _safe})}\n\n"
                                 stream_source = iter([])  # already consumed
-                    except Exception:
+                    except Exception as _primary_exc:
                         # Actual exception (not swallowed by agent) — fallback to Groq
                         actual_mc = _groq_fallback_mc
+                        _primary_error = str(_primary_exc)
+                        app.logger.warning('Chat: %s raised, using the backup model: %s',
+                                           mc.provider, redact_secrets(_primary_error)[:300])
                         stream_source = _stream_free_tier_chat(msg_text, conversation_history, preferences_context)
 
                 _approval_sentinel = '\x00APPROVAL_REQUIRED\x00'
@@ -3977,8 +4061,13 @@ def api_chat_stream():
                         _real_balance = CreditService.balance(uid)
                     except Exception:
                         _real_balance = None
+                app.logger.error('Chat stream failed (%s): %s', actual_mc.provider, redact_secrets(str(e))[:300])
+                if actual_mc is _groq_fallback_mc:
+                    _err_text = _fallback_failure_message(mc.provider, _primary_error)
+                else:
+                    _err_text = 'Something went wrong while answering. Nothing was changed. Please try again.'
                 try:
-                    yield f"data: {_json.dumps({'type': 'error', 'content': str(e)})}\n\n"
+                    yield f"data: {_json.dumps({'type': 'error', 'content': _err_text})}\n\n"
                     # Always send done so the frontend doesn't hang waiting for stream close.
                     # Omit credits_remaining entirely if the balance lookup itself
                     # failed — the frontend already treats "undefined" as "leave the
@@ -4260,6 +4349,8 @@ def sync_infrastructure():
     try:
         from tasks.cloud_tasks import sync_user_infrastructure_task
         task = sync_user_infrastructure_task.delay(current_user.id)
+        # Only the user who queued a sync may poll it (task ids are global).
+        session['sync_task_ids'] = (session.get('sync_task_ids') or [])[-9:] + [task.id]
         return jsonify({'task_id': task.id, 'status': 'queued'})
     except Exception as e:
         # Celery/Redis unavailable — run synchronously
@@ -4282,6 +4373,8 @@ def sync_infrastructure():
 @login_required
 def sync_status(task_id):
     """Poll the status of a queued infrastructure sync task."""
+    if task_id not in (session.get('sync_task_ids') or []):
+        return jsonify({'status': 'error', 'error': 'Unknown sync task'}), 404
     try:
         from celery_app import celery as _celery
         task = _celery.AsyncResult(task_id)
@@ -4299,11 +4392,13 @@ def sync_status(task_id):
                 'total_savings': result.get('total_savings', 0),
             })
         elif task.state == 'FAILURE':
-            return jsonify({'status': 'failed', 'error': str(task.result)})
+            app.logger.warning(f"Sync task {task_id} failed: {task.result}")
+            return jsonify({'status': 'failed', 'error': 'The sync failed. Try again shortly.'})
         else:
             return jsonify({'status': task.state.lower()})
     except Exception as e:
-        return jsonify({'status': 'error', 'error': str(e)}), 500
+        app.logger.error(f"Sync status lookup failed for {task_id}: {e}")
+        return jsonify({'status': 'error', 'error': 'Could not read the sync status.'}), 500
 
 
 @app.route('/api/dashboard/recommendations/<int:rec_id>/dismiss', methods=['POST'])
@@ -4484,13 +4579,17 @@ def submit_contact():
         if not data:
             return jsonify({'error': 'No data provided'}), 400
 
-        name = data.get('name', '').strip()
-        email = data.get('email', '').strip()
-        category = data.get('category', '').strip()
-        message = data.get('message', '').strip()
+        name = str(data.get('name', '')).strip()
+        email = str(data.get('email', '')).strip()
+        category = str(data.get('category', '')).strip()
+        message = str(data.get('message', '')).strip()
 
         if not all([name, email, category, message]):
             return jsonify({'error': 'All fields are required'}), 400
+
+        if (len(name) > 100 or len(email) > 254 or len(category) > 50
+                or len(message) > 5000 or any(c in name + email + category for c in '\r\n')):
+            return jsonify({'error': 'One or more fields are too long or contain invalid characters'}), 400
 
         try:
             validate_email(email, check_deliverability=False)
@@ -4517,15 +4616,17 @@ def submit_contact():
         # Forward message to support inbox
         try:
             support_email = os.getenv('SUPPORT_EMAIL', 'hello@devopsagent.io')
+            safe_name, safe_email = html_escape(name), html_escape(email)
+            safe_category, safe_message = html_escape(category), html_escape(message)
             html = email_service._wrap_html(f"""
                 <h2 style="color:#333;margin-bottom:12px;">New Contact Message</h2>
                 <table style="width:100%;border-collapse:collapse;font-size:14px;">
-                    <tr><td style="padding:8px 0;color:#666;width:100px;"><strong>From</strong></td><td style="padding:8px 0;">{name} &lt;{email}&gt;</td></tr>
-                    <tr><td style="padding:8px 0;color:#666;"><strong>Category</strong></td><td style="padding:8px 0;">{category}</td></tr>
-                    <tr><td style="padding:8px 0;color:#666;"><strong>Message</strong></td><td style="padding:8px 0;white-space:pre-wrap;">{message}</td></tr>
+                    <tr><td style="padding:8px 0;color:#666;width:100px;"><strong>From</strong></td><td style="padding:8px 0;">{safe_name} &lt;{safe_email}&gt;</td></tr>
+                    <tr><td style="padding:8px 0;color:#666;"><strong>Category</strong></td><td style="padding:8px 0;">{safe_category}</td></tr>
+                    <tr><td style="padding:8px 0;color:#666;"><strong>Message</strong></td><td style="padding:8px 0;white-space:pre-wrap;">{safe_message}</td></tr>
                 </table>
                 <div style="margin-top:20px;">
-                    <a href="mailto:{email}" style="display:inline-block;padding:10px 24px;background:linear-gradient(135deg,#ff6b35,#f7931e);color:white;text-decoration:none;border-radius:8px;font-weight:600;">Reply to {name}</a>
+                    <a href="mailto:{safe_email}" style="display:inline-block;padding:10px 24px;background:linear-gradient(135deg,#ff6b35,#f7931e);color:white;text-decoration:none;border-radius:8px;font-weight:600;">Reply to {safe_name}</a>
                 </div>
             """)
             email_service.send_email(support_email, f"[DevOps Agent] Contact: {category} from {name}", html)
@@ -4884,6 +4985,15 @@ def remove_shortcut(shortcut):
 
 # ===== LEARNING MODE API =====
 
+# Proficiency domains the learning pages know about. The session summary's deltas come from a
+# model reading the transcript (which includes cloud tool output), so only these keys and a
+# bounded gain per session are kept.
+PROFICIENCY_DOMAINS = frozenset({'aws', 'kubernetes', 'azure', 'gcp', 'devops', 'cicd',
+                                 'terraform', 'docker', 'linux', 'networking', 'security',
+                                 'monitoring'})
+PROFICIENCY_MAX_DELTA = 10
+
+
 @app.route('/api/learning/session-summary', methods=['POST'])
 @login_required
 def learning_session_summary():
@@ -4957,9 +5067,15 @@ Transcript:
 
         if prefs:
             levels = prefs.learning_level if isinstance(prefs.learning_level, dict) else {}
-            for domain, delta in summary_data.get('proficiency_deltas', {}).items():
-                current = levels.get(domain, 0)
-                levels[domain] = min(100, current + int(delta))
+            deltas = summary_data.get('proficiency_deltas')
+            for domain, delta in (deltas.items() if isinstance(deltas, dict) else []):
+                if domain not in PROFICIENCY_DOMAINS:
+                    continue
+                try:
+                    delta = max(0, min(PROFICIENCY_MAX_DELTA, int(delta)))
+                except (TypeError, ValueError):
+                    continue
+                levels[domain] = min(100, int(levels.get(domain, 0) or 0) + delta)
             prefs.learning_level = levels
             from sqlalchemy.orm.attributes import flag_modified
             flag_modified(prefs, 'learning_level')
@@ -4971,7 +5087,7 @@ Transcript:
     except Exception as e:
         db.session.rollback()
         logger.error(f"Error generating learning summary: {str(e)}", exc_info=True)
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': 'The session summary could not be generated. Please try again.'}), 500
 
 
 @app.route('/api/learning/history', methods=['GET'])
@@ -5073,11 +5189,9 @@ def reset_proficiency():
         initial_levels = data.get('levels', {})
 
         # Validate — only known domains, values 0-100
-        valid_domains = {'aws', 'kubernetes', 'azure', 'gcp', 'devops', 'cicd',
-                         'terraform', 'docker', 'linux', 'networking', 'security', 'monitoring'}
         sanitized = {}
         for domain, val in initial_levels.items():
-            if domain in valid_domains:
+            if domain in PROFICIENCY_DOMAINS:
                 sanitized[domain] = max(0, min(100, int(val)))
 
         prefs = UserPreferences.query.filter_by(user_id=current_user.id).first()
@@ -5296,10 +5410,14 @@ def remove_memory(memory_id):
 
 @app.route('/api/sandbox/run', methods=['POST'])
 @login_required
+@_admin_required
 def run_sandbox_command():
-    """Execute a command in a Docker sandbox."""
+    """Execute a command in a Docker sandbox on this server (self-hosted, admins only)."""
     from services.sandbox import run_sandboxed, run_script_sandboxed, is_docker_available
+    from src.tools.host_local import host_tools_enabled
 
+    if not host_tools_enabled():
+        return jsonify({'error': 'Not available on this server'}), 404
     if not is_docker_available():
         return jsonify({'error': 'Docker sandbox not available on this system'}), 503
 
@@ -5310,18 +5428,21 @@ def run_sandbox_command():
     if not command and not script:
         return jsonify({'error': 'command or script required'}), 400
 
+    try:
+        timeout = max(1, min(int(data.get('timeout', 30)), 60))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'timeout must be a number of seconds'}), 400
+
+    # Always without network: with it, a container reaches the instance
+    # metadata endpoint and this server's internal services.
     if script:
         result = run_script_sandboxed(
             script=script,
             language=data.get('language', 'sh'),
-            timeout=min(data.get('timeout', 30), 60),
+            timeout=timeout,
         )
     else:
-        result = run_sandboxed(
-            command=command,
-            timeout=min(data.get('timeout', 30), 60),
-            network=data.get('network', False),
-        )
+        result = run_sandboxed(command=command, timeout=timeout, network=False)
 
     return jsonify(result)
 
@@ -5346,12 +5467,37 @@ def search_user_memories():
     return jsonify({'results': results})
 
 
+def _running_version() -> str:
+    """Short commit of the code this process started from, or 'unknown'.
+
+    Read once: deploys (deploy/home/update.sh) pull and then restart, so the
+    commit can't change under a running process. Lets anyone confirm a fix is
+    live with curl instead of a shell on the server.
+    """
+    import subprocess
+    sha = os.environ.get('GIT_COMMIT', '').strip()
+    if not sha:
+        try:
+            sha = subprocess.run(
+                ['git', 'rev-parse', '--short=7', 'HEAD'],
+                cwd=os.path.dirname(os.path.abspath(__file__)),
+                capture_output=True, text=True, timeout=5,
+            ).stdout.strip()
+        except Exception:
+            sha = ''
+    return sha[:7] or 'unknown'
+
+
+_RUNNING_VERSION = _running_version()
+
+
 @app.route('/health', methods=['GET'])
 def health():
     """Health check endpoint."""
     return jsonify({
         'status': 'healthy',
         'timestamp': datetime.now().isoformat(),
+        'version': _RUNNING_VERSION,
     })
 
 
@@ -5370,9 +5516,10 @@ def init_database():
         }), 403
 
     # Verify the secret token
-    provided_token = request.headers.get('X-Init-Secret') or request.json.get('secret') if request.json else None
-    if not provided_token or provided_token != init_secret:
-        security_logger.warning(f"Unauthorized database initialization attempt from {request.remote_addr}")
+    body = request.get_json(silent=True) or {}
+    provided_token = request.headers.get('X-Init-Secret') or body.get('secret')
+    if not provided_token or not hmac.compare_digest(str(provided_token), init_secret):
+        security_logger.warning(f"Unauthorized database initialization attempt from {client_ip()}")
         return jsonify({'error': 'Unauthorized'}), 403
 
     try:

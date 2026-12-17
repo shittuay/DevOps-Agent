@@ -15,7 +15,7 @@ import openai
 import pytest
 
 from routes import curriculum
-from services.model_router import DEFAULT_KIMI_MODEL
+from services.model_router import DEFAULT_KIMI_MODEL, KIMI_FALLBACK_MODEL
 
 MODULE_ID = 'linux-cli'
 GOOD_QUIZ = [{'question': f'Q{i}?', 'options': ['a', 'b', 'c', 'd'], 'correct': i % 4,
@@ -60,13 +60,13 @@ def _ask(client):
 
 
 def test_default_model_is_the_app_wide_kimi_model_not_moonshot_v1(no_env_override):
-    assert curriculum._curriculum_models() == [DEFAULT_KIMI_MODEL]
+    assert curriculum._curriculum_models() == [DEFAULT_KIMI_MODEL, KIMI_FALLBACK_MODEL]
     assert not any(m.startswith('moonshot-v1') for m in curriculum._curriculum_models())
 
 
 def test_override_is_tried_first_then_the_default(monkeypatch):
     monkeypatch.setenv('CURRICULUM_MODEL', 'some-other-model')
-    assert curriculum._curriculum_models() == ['some-other-model', DEFAULT_KIMI_MODEL]
+    assert curriculum._curriculum_models() == ['some-other-model', DEFAULT_KIMI_MODEL, KIMI_FALLBACK_MODEL]
 
 
 def test_coach_streams_only_the_answer_text(coach):
@@ -157,8 +157,9 @@ def test_quiz_rejects_unusable_replies(coach, text):
     curriculum._quiz_cache.pop(MODULE_ID, None)
     fake.chat.completions.create.return_value = _quiz_reply(text)
     resp = client.post('/curriculum/api/quiz/generate', json={'module_id': MODULE_ID})
-    assert resp.status_code == 500
+    assert resp.status_code == 200  # headers go out before the model answers
     assert 'Failed to parse quiz questions' in resp.get_json()['error']
+    assert MODULE_ID not in curriculum._quiz_cache
 
 
 def test_quiz_provider_error_is_readable(coach):
@@ -166,5 +167,66 @@ def test_quiz_provider_error_is_readable(coach):
     curriculum._quiz_cache.pop(MODULE_ID, None)
     fake.chat.completions.create.side_effect = _status_error(openai.AuthenticationError, 401, 'bad key sk-SECRET')
     resp = client.post('/curriculum/api/quiz/generate', json={'module_id': MODULE_ID})
-    assert resp.status_code == 502
-    assert 'sk-SECRET' not in resp.get_json()['error']
+    assert resp.status_code == 200
+    error = resp.get_json()['error']
+    assert 'API key' in error and 'sk-SECRET' not in error
+
+
+def test_coach_sends_a_keepalive_before_the_model_answers(coach):
+    """Headers must reach Cloudflare at once, or a long think ends in HTTP 524."""
+    client, fake = coach
+    fake.chat.completions.create.return_value = iter([_chunk(content='hi')])
+    resp, events = _ask(client)
+    body = resp.get_data(as_text=True)
+    assert body.startswith(curriculum.SSE_KEEPALIVE)
+    assert [e.get('text') for e in events] == ['hi']
+
+
+def test_keepalive_is_sent_while_the_model_is_silent():
+    import time as _time
+
+    def slow():
+        _time.sleep(0.35)
+        yield 'data: {"text": "late"}\n\n'
+
+    out = list(curriculum._sse_with_keepalive(slow(), interval=0.1))
+    assert out[-1] == 'data: {"text": "late"}\n\n'
+    assert out.count(curriculum.SSE_KEEPALIVE) >= 3  # the first one plus heartbeats
+
+
+def test_keepalive_wrapper_ends_when_the_events_end():
+    out = list(curriculum._sse_with_keepalive(iter(['a', 'b']), interval=5))
+    assert out == [curriculum.SSE_KEEPALIVE, 'a', 'b']
+
+
+def test_quiz_sends_whitespace_first_and_saves_the_quiz(coach):
+    """A long think must not end in HTTP 524, and the pending quiz must still be saved."""
+    from models import UserPendingQuiz
+    client, fake = coach
+    curriculum._quiz_cache.pop(MODULE_ID, None)
+    fake.chat.completions.create.return_value = _quiz_reply(json.dumps(GOOD_QUIZ))
+    resp = client.post('/curriculum/api/quiz/generate', json={'module_id': MODULE_ID})
+    body = resp.get_data(as_text=True)
+    assert body.startswith(' ') and json.loads(body)['questions'] == GOOD_QUIZ
+    assert UserPendingQuiz.query.filter_by(module_id=MODULE_ID).count() == 1
+    curriculum._quiz_cache.pop(MODULE_ID, None)
+
+
+def test_json_keepalive_pads_while_the_work_is_slow():
+    import time as _time
+
+    def work():
+        _time.sleep(0.35)
+        return 42
+
+    out = list(curriculum._json_after_keepalive(work, lambda r, e: {'r': r, 'e': e}, interval=0.1))
+    assert out[-1] == json.dumps({'r': 42, 'e': None})
+    assert len(out) >= 4 and all(x == ' ' for x in out[:-1])
+
+
+def test_json_keepalive_hands_errors_to_finish():
+    def work():
+        raise ValueError('bad')
+
+    out = list(curriculum._json_after_keepalive(work, lambda r, e: {'err': type(e).__name__}, interval=5))
+    assert out == [' ', json.dumps({'err': 'ValueError'})]

@@ -3,6 +3,7 @@ from flask_login import current_user, login_required
 
 from models import ApprovalRequest, InfrastructureChange, OrganizationMember, User, db
 from functools import wraps
+from extensions import limiter
 
 from services.rbac import user_is_admin, user_is_approver, user_active_org_ids, user_admin_org_ids
 
@@ -98,16 +99,34 @@ def get_pending():
     return jsonify(result)
 
 
-@approvals_bp.route('/api/approvals/count')
-@login_required
-@_reviewer_required
-def get_count():
+def _own_confirmable_count(user) -> int:
+    """The user's own pending requests that only they can confirm."""
     from services import approval_service
-    reqs = approval_service.get_pending_for_approver(current_user.id)
-    return jsonify({'count': len(reqs) + len(_pending_changes_for_reviewer())})
+    n = sum(1 for r in approval_service.get_pending_for_requester(user.id)
+            if approval_service.can_self_confirm(r))
+    n += sum(1 for c in InfrastructureChange.query.filter_by(user_id=user.id, status='pending').all()
+             if approval_service.can_confirm_own_change(c, user))
+    return n
+
+
+@approvals_bp.route('/api/approvals/count')
+@limiter.exempt  # polled by every page and the chat card; the 500/day per-IP default locked it out
+@login_required
+def get_count():
+    """Everything waiting on this user: requests they review, plus their own ones only
+    they can confirm. Open to every signed-in user (the nav badge is shown to all);
+    before 2026-10-17 it was reviewer-only, and an admin's own requests never counted."""
+    from services import approval_service
+    reviewing = 0
+    if _is_reviewer(current_user):
+        reviewing = (len(approval_service.get_pending_for_approver(current_user.id))
+                     + len(_pending_changes_for_reviewer()))
+    own = _own_confirmable_count(current_user)
+    return jsonify({'count': reviewing + own, 'reviewing': reviewing, 'own': own})
 
 
 @approvals_bp.route('/api/approvals/<int:approval_id>/status')
+@limiter.exempt  # polled by every page and the chat card; the 500/day per-IP default locked it out
 @login_required
 def get_status(approval_id):
     from services import approval_service
@@ -115,13 +134,44 @@ def get_status(approval_id):
     is_approver = approval_service.can_approve(req, current_user)
     if current_user.id != req.requester_id and not is_approver:
         return jsonify({'error': 'Access denied'}), 403
+    approval_service._recover_interrupted_runs()
+    if req.status == 'approved':
+        approval_service.take_back_if_orphaned(req)
+        # Doesn't rely on the scheduler, which a host may run with DISABLE_SCHEDULER=1.
+        approval_service.alert_stuck_runs(only_id=req.id)
     data = req.to_dict()
+    data['running'] = req.status == 'approved'
+    if req.status == 'executed':
+        data['summary'] = approval_service.summarize_result(req.tool_name, req.execution_result)
     data['can_confirm'] = (
         current_user.id == req.requester_id
         and req.status == 'pending'
         and approval_service.can_self_confirm(req)
     )
+    data['can_download'] = current_user.id == req.requester_id and bool(req.download_payload)
+    if data['can_download']:
+        data['download_url'] = url_for('approvals.download_result', approval_id=req.id)
     return jsonify(data)
+
+
+@approvals_bp.route('/api/approvals/<int:approval_id>/download')
+@login_required
+def download_result(approval_id):
+    """The requester's one-time copy of a new key or secret an approved call returned."""
+    from flask import Response
+    from services import approval_service
+    file = approval_service.download_result(approval_id, current_user.id)
+    if not file:
+        return jsonify({'error': 'This download is not available. It can be downloaded once, '
+                                 'within an hour of the action running.'}), 404
+    filename = ''.join(c for c in str(file.get('filename') or 'result.txt')
+                       if c.isalnum() or c in '._-') or 'result.txt'
+    return Response(
+        file.get('content') or '',
+        mimetype=file.get('content_type') or 'application/octet-stream',
+        headers={'Content-Disposition': f'attachment; filename="{filename}"',
+                 'Cache-Control': 'no-store'},
+    )
 
 
 @approvals_bp.route('/approvals/mine')
@@ -163,7 +213,7 @@ def get_mine():
 @login_required
 def confirm_own(approval_id):
     from services import approval_service
-    result = approval_service.confirm_own(approval_id, current_user.id)
+    result = approval_service.confirm_own(approval_id, current_user.id, background=True)
     return jsonify(result), (200 if result['success'] else 400)
 
 
@@ -247,7 +297,7 @@ def get_history():
 def approve(approval_id):
     data = request.get_json() or {}
     from services import approval_service
-    result = approval_service.approve(approval_id, current_user.id, data.get('note'))
+    result = approval_service.approve(approval_id, current_user.id, data.get('note'), background=True)
     status = 200 if result['success'] else 400
     return jsonify(result), status
 

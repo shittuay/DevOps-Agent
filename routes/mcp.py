@@ -33,12 +33,15 @@ Supported JSON-RPC methods:
   ping                    Keepalive
 """
 
+from src.utils.client_ip import client_ip
+import base64
 import hashlib
 import hmac
 import json
 import logging
 import os
 import queue
+import re
 import secrets
 import threading
 import time
@@ -98,12 +101,15 @@ OAUTH_CLIENT_ID     = os.environ.get('MCP_OAUTH_CLIENT_ID',     'claude-connecto
 OAUTH_CLIENT_SECRET = os.environ.get('MCP_OAUTH_CLIENT_SECRET', 'devopsagent-mcp-secret-2026')
 
 # Redirect URIs the built-in client is allowed to send an authorization code
-# to. Both OAUTH_CLIENT_ID and OAUTH_CLIENT_SECRET are published in
-# templates/docs.html for the self-service "Connect via Claude.ai
-# (Connectors)" flow, so this client cannot rely on the secret as its actual
+# to. OAUTH_CLIENT_ID and OAUTH_CLIENT_SECRET were published in
+# templates/docs.html until 2026-10-16 (connectors now use Dynamic Client
+# Registration), so this client cannot rely on the secret as its actual
 # security boundary — the redirect_uri allowlist below is what actually
 # stops an attacker from pointing a victim's authorization code at an
 # attacker-controlled origin (see CLAUDE_RUNBOOK.md's 2026-08-30 entry).
+# RFC 7636 §4.2: an S256 challenge is the 43-char unpadded base64url of a SHA-256 digest.
+_PKCE_CHALLENGE_RE = re.compile(r'[A-Za-z0-9_-]{43}')
+
 _BUILTIN_CLIENT_REDIRECT_URIS = frozenset(
     u.strip() for u in os.environ.get(
         'MCP_OAUTH_BUILTIN_REDIRECT_URIS',
@@ -407,6 +413,10 @@ def _get_all_tools():
             'src.tools.alerting_tools',
         ]
 
+        from src.tools.host_local import host_tools_enabled, is_host_local
+        if not host_tools_enabled():
+            loaders = [m for m in loaders if not is_host_local(m)]
+
         all_tools = []
         for module_path in loaders:
             try:
@@ -422,53 +432,170 @@ def _get_all_tools():
         return _tool_cache, _tool_map
 
 
+# Read-only by name: list, get, describe, show, search, check, validate, health.
+_READ_ONLY_PREFIXES = (
+    'list_', 'get_', 'describe_', 'show_', 'search_', 'check_',
+    'validate_', 'view_', 'fetch_', 'query_', 'count_', 'find_', 'top_',
+)
+_READ_ONLY_SEGMENTS = ('_list', '_status', '_info', '_health', '_logs', '_history', '_usage')
+# "<provider>_get_<noun>" and friends (docker_get_stats, pagerduty_get_incident).
+_READ_ONLY_SECOND_WORDS = ('get', 'describe', 'search', 'show')
+# Reads whose names the patterns above can't recognise.
+_READ_ONLY_NAMES = frozenset({
+    'aws_api_read', 'azure_api_read', 'gcp_api_read', 'k8s_api_read',
+    'run_smoke_test', 'audit_security_group_rules',
+    'terraform_show', 'terraform_validate', 'terraform_graph', 'terraform_providers',
+    'ansible_doc', 'ansible_ping', 'ansible_facts', 'ansible_config_dump',
+    'ansible_playbook_syntax_check',
+    'git_count_objects', 'git_get_remote_url', 'git_log_file', 'git_reflog',
+    'git_search_commits', 'git_shortlog',
+})
+# Writes that leave the same end state however often they run (they set a value).
+_IDEMPOTENT_WRITE_PREFIXES = ('put_', 'set_', 'tag_', 'untag_', 'add_tags')
+
+
 def _get_tool_annotations(tool_name: str) -> Dict[str, Any]:
-    """Return MCP safety annotations for a tool based on its risk classification."""
+    """MCP hints for a tool, every one set explicitly to true or false.
+
+    Directory reviews (Claude and ChatGPT) check the hints against what each tool
+    does and reject a connector over a mismatch or an unset hint. Until 2026-10-23
+    only high-risk tools were marked destructive, so ~200 medium-risk tools that
+    overwrite or remove settings (put_iam_inline_policy, revoke_security_group_ingress,
+    update_cloudformation_stack...) said destructiveHint false, and no tool set
+    idempotentHint.
+
+    - destructive: anything safety.py rates medium or above (it asks for
+      confirmation because it changes or removes something existing), plus the
+      action-aware manage_* tools, which can stop or terminate.
+    - read-only: a read by name, and rated low risk.
+    - idempotent: reads, and writes that set a value (put_/set_/tag_).
+    - openWorld: every tool reaches the user's cloud or an external service.
+    """
     from src.agent.safety import SafetyValidator
 
     name = tool_name.lower()
-
-    # Read-only tools: list, get, describe, show, search, check, validate, health
-    _READ_ONLY_PREFIXES = (
-        'list_', 'get_', 'describe_', 'show_', 'search_', 'check_',
-        'validate_', 'view_', 'fetch_', 'query_', 'count_',
-    )
-    _READ_ONLY_SUBSTRINGS = ('_list', '_status', '_info', '_health', '_logs', '_history', '_usage')
-
-    is_read_only = (
-        any(name.startswith(p) for p in _READ_ONLY_PREFIXES)
-        or any(s in name for s in _READ_ONLY_SUBSTRINGS)
+    words = name.split('_')
+    # Match whole name segments: a plain substring test made create_listener read-only.
+    padded = name + '_'
+    named_read = (
+        name in _READ_ONLY_NAMES
+        or name.startswith(_READ_ONLY_PREFIXES)
+        or any(s + '_' in padded for s in _READ_ONLY_SEGMENTS)
+        or (len(words) > 2 and words[1] in _READ_ONLY_SECOND_WORDS)
     )
 
-    is_destructive = (
-        tool_name in SafetyValidator.validate_tool_call.__code__.co_consts
-        or SafetyValidator._matches_high_risk_pattern(tool_name)
-    )
+    risk = SafetyValidator().validate_tool_call(tool_name, {}).risk_level
+    destructive = risk in ('medium', 'high', 'critical') or name.startswith('manage_')
+    read_only = named_read and not destructive
+    idempotent = read_only or name.startswith(_IDEMPOTENT_WRITE_PREFIXES)
 
-    # Use the actual sets from safety.py for accurate classification
-    sv = SafetyValidator()
-    result = sv.validate_tool_call(tool_name, {})
-    is_destructive = result.risk_level in ('high', 'critical')
-    is_medium = result.risk_level == 'medium'
+    return {
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": True,
+    }
 
-    if is_read_only and not is_destructive and not is_medium:
-        return {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True}
-    if is_destructive:
-        return {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True}
-    return {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True}
+
+_TITLE_WORDS = {
+    'ec2': 'EC2', 'ebs': 'EBS', 'ecs': 'ECS', 'eks': 'EKS', 'ecr': 'ECR', 'efs': 'EFS',
+    'rds': 'RDS', 's3': 'S3', 'iam': 'IAM', 'vpc': 'VPC', 'vpcs': 'VPCs', 'ami': 'AMI',
+    'sns': 'SNS', 'sqs': 'SQS', 'ssm': 'SSM', 'acm': 'ACM', 'waf': 'WAF', 'msk': 'MSK',
+    'nat': 'NAT', 'nacl': 'NACL', 'eni': 'ENI', 'enis': 'ENIs', 'oidc': 'OIDC', 'api': 'API',
+    'gcp': 'GCP', 'gke': 'GKE', 'gcs': 'GCS', 'sql': 'SQL', 'nsg': 'NSG', 'vm': 'VM',
+    'vms': 'VMs', 'k8s': 'Kubernetes', 'hpa': 'HPA', 'hpas': 'HPAs', 'pvc': 'PVC',
+    'pvs': 'PVs', 'pvcs': 'PVCs', 'ip': 'IP', 'ips': 'IPs', 'cidr': 'CIDR', 'url': 'URL',
+    'aws': 'AWS', 'tcp': 'TCP', 'http': 'HTTP', 'mcp': 'MCP', 'sso': 'SSO', 'cors': 'CORS',
+    'opsgenie': 'OpsGenie', 'pagerduty': 'PagerDuty', 'github': 'GitHub', 'gitlab': 'GitLab',
+    'sonarqube': 'SonarQube', 'devopsagent': 'DevOps Agent', 'dynamodb': 'DynamoDB',
+    'cloudwatch': 'CloudWatch', 'cloudformation': 'CloudFormation', 'cloudfront': 'CloudFront',
+    'cloudtrail': 'CloudTrail', 'elasticache': 'ElastiCache', 'opensearch': 'OpenSearch',
+    'documentdb': 'DocumentDB', 'appsync': 'AppSync', 'bigquery': 'BigQuery',
+    'eventbridge': 'EventBridge', 'pubsub': 'Pub/Sub', 'xray': 'X-Ray', 'tf': 'Terraform',
+}
+
+
+def _tool_title(name: str) -> str:
+    """Human-readable title for a tool name, e.g. get_ec2_instances -> Get EC2 Instances."""
+    return ' '.join(_TITLE_WORDS.get(w, w.capitalize()) for w in name.split('_') if w)
+
+
+# Connectors Directory policy: tool descriptions may not instruct the model about other
+# tools or about its own behaviour. The chat agent's descriptions do both on purpose (they
+# stop it guessing an AMI id, for example), so the connector gets plain versions of those.
+_ALL_REGIONS = ('List {what} across all AWS regions in parallel, for questions about '
+                '{what} "across all regions", "globally" or "everywhere".')
+_MCP_DESCRIPTIONS = {
+    'list_lambda_all_regions': _ALL_REGIONS.format(what='Lambda functions'),
+    'list_rds_all_regions': _ALL_REGIONS.format(what='RDS instances'),
+    'list_ecs_all_regions': _ALL_REGIONS.format(what='ECS clusters'),
+    'list_eks_all_regions': _ALL_REGIONS.format(what='EKS clusters'),
+    'list_vpcs_all_regions': _ALL_REGIONS.format(what='VPCs'),
+    'list_security_groups_all_regions': _ALL_REGIONS.format(what='security groups'),
+    'create_ec2_instance': (
+        'Create EC2 instances from a concrete AMI ID (it does not look up an AMI from an OS '
+        'name). Creates one instance unless count is given. Setup that must happen at launch '
+        '(installing packages, starting a service, writing files) goes in user_data.'),
+    'manage_ec2_instance': (
+        'Start, stop, reboot or terminate an existing EC2 instance by instance_id. It does '
+        'not create instances.'),
+    'find_ami': (
+        'Find the newest official AMI ID for a distribution (ubuntu, amazon-linux, debian, '
+        'rhel, suse, windows) or the AWS Deep Learning Base GPU AMI (dlami-gpu: Ubuntu with '
+        'the NVIDIA driver, Docker and the NVIDIA container toolkit, for GPU instances). '
+        'Results come only from the distribution vendor\'s own AWS account, so lookalike '
+        'public images are never returned.'),
+    'delete_cloudwatch_alarm': 'Delete one or more CloudWatch alarms by exact name.',
+    'cleanup_ebs_volume': 'Detach an EBS volume if it is attached, then delete it, in one step.',
+    'aws_api_read': (
+        'Call any read-only AWS API operation (describe/list/get/head) for services without '
+        'a dedicated tool. Examples: describe_task_definition (ECS), list_hosted_zones '
+        '(Route53), list_certificates (ACM), get_function_configuration (Lambda). Read-only: '
+        'it does not create, change or delete anything.'),
+    'aws_api_write': (
+        'Call any AWS API operation that creates, changes or deletes resources, for services '
+        'without a dedicated tool. Examples: modify_db_instance (RDS), '
+        'update_function_configuration (Lambda), change_resource_record_sets (Route53), '
+        'put_bucket_lifecycle_configuration (S3). Calls wait for approval before they run.'),
+    'k8s_api_read': (
+        'Call any read-only Kubernetes API for resources without a dedicated tool. api_group '
+        'selects the client: core (pods/services/configmaps/PVCs/nodes), apps '
+        '(deployments/statefulsets/daemonsets), batch (jobs/cronjobs), networking '
+        '(ingresses/networkpolicies), rbac (roles/bindings), autoscaling (HPAs), policy '
+        '(PodDisruptionBudgets), storage (storageclasses), custom (CRDs). Read-only.'),
+    'azure_api_read': (
+        'Call any read-only Azure SDK operation (list/get/check) for resources without a '
+        'dedicated tool. client_type: compute, storage, network, resource, monitor, '
+        'container, sql. operation_path is the dot-separated SDK path, e.g. '
+        '"virtual_machine_scale_sets.list". Read-only.'),
+    'gcp_api_read': (
+        'Call any read-only GCP API (list/get) for services without a dedicated tool, e.g. '
+        'Cloud DNS managed zones, Memorystore Redis instances, Cloud Scheduler jobs, '
+        'Artifact Registry repositories. Read-only.'),
+    'terraform_job_status': (
+        'Check the status of a long-running Terraform job by job_id: running, complete or '
+        'failed.'),
+}
 
 
 def _to_mcp_tool(tool: Dict[str, Any]) -> Dict[str, Any]:
-    """Convert an internal tool definition to MCP tool format with safety annotations."""
+    """Convert an internal tool definition to MCP tool format with safety annotations.
+
+    The Connectors Directory requires every tool to have a title plus readOnlyHint or
+    destructiveHint. `title` is set both on the tool (newer MCP versions) and in
+    `annotations` (2025-03-26, the version this server speaks).
+    """
+    title = tool.get('title') or _tool_title(tool["name"])
     return {
         "name": tool["name"],
-        "description": tool.get("description", ""),
+        "title": title,
+        "description": _MCP_DESCRIPTIONS.get(tool["name"], tool.get("description", "")),
         "inputSchema": tool.get("input_schema", {
             "type": "object",
             "properties": {},
             "required": []
         }),
-        "annotations": _get_tool_annotations(tool["name"]),
+        "annotations": {"title": title, **_get_tool_annotations(tool["name"])},
     }
 
 
@@ -492,11 +619,9 @@ def _authenticate() -> Optional[Dict[str, Any]]:
     Validate Bearer token — accepts both API keys and OAuth access tokens.
     Returns an object with a .user_id attribute on success, None on failure.
     """
+    # Header only: a key in the URL ends up in proxy and access logs.
     raw_auth = request.headers.get('Authorization', '')
-    bearer = (
-        raw_auth.removeprefix('Bearer ').strip()
-        or request.args.get('api_key', '')
-    )
+    bearer = raw_auth.removeprefix('Bearer ').strip()
     logger.info(f"MCP auth: method={request.method} path={request.path} "
                 f"has_auth_header={bool(raw_auth)} bearer_len={len(bearer)} "
                 f"oauth_tokens_count={len(_oauth_tokens)}")
@@ -518,10 +643,18 @@ def _authenticate() -> Optional[Dict[str, Any]]:
         from services.api_gateway import APIGatewayService
         svc = APIGatewayService()
         result = svc.get_api_key_by_key(bearer)
-        if result:
-            logger.info(f"MCP auth: API key accepted")
-        else:
+        if not result:
             logger.warning(f"MCP auth: API key not found either — rejecting")
+            return None
+        # Same scope and IP allow-list rules as the developer API: MCP runs tools.
+        from services.api_key_service import key_allows, key_ip_allowed
+        if not key_ip_allowed(result, client_ip()):
+            logger.warning("MCP auth: API key used from an IP outside its allow-list — rejecting")
+            return None
+        if not key_allows(result, 'execute'):
+            logger.warning("MCP auth: API key scopes do not allow tool calls — rejecting")
+            return None
+        logger.info(f"MCP auth: API key accepted")
         return result
     except Exception as e:
         logger.error(f"MCP auth: API key lookup error: {e}")
@@ -596,9 +729,12 @@ def _handle_tools_list(req_id: Any, params: Dict, user_id: int) -> Dict:
     tools, _ = _get_all_tools()
     health_tool = {
         "name": "devopsagent_health",
+        "title": "DevOps Agent Health",
         "description": "Returns server status, protocol version, and tool count. No cloud credentials required.",
         "inputSchema": {"type": "object", "properties": {}, "required": []},
-        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+        "annotations": {"title": "DevOps Agent Health", "readOnlyHint": True,
+                        "destructiveHint": False, "idempotentHint": True,
+                        "openWorldHint": False},
     }
     return _ok(req_id, {
         "tools": [health_tool] + [_to_mcp_tool(t) for t in tools],
@@ -1142,6 +1278,14 @@ def oauth_authorize():
         return jsonify({'error': 'invalid_request',
                         'error_description': 'redirect_uri does not match a redirect_uri registered for this client_id'}), 400
 
+    # PKCE (S256) is mandatory for every client. The built-in client's secret
+    # is published, so it is no better than a public client, and a code issued
+    # without a challenge could be redeemed by whoever intercepted it with any
+    # code_verifier at all (the token endpoint only checks a stored challenge).
+    if code_challenge_method != 'S256' or not _PKCE_CHALLENGE_RE.fullmatch(code_challenge):
+        return jsonify({'error': 'invalid_request',
+                        'error_description': 'PKCE required: send code_challenge with code_challenge_method=S256'}), 400
+
     def render(error=None, **extra):
         return render_template_string(_AUTHORIZE_HTML,
                                       client_id=client_id,
@@ -1214,7 +1358,7 @@ def oauth_authorize():
 
         # Correct password, no 2FA: reset the shared failed-attempt counter,
         # mirroring /login's own success path.
-        user.update_last_login(ip_address=request.remote_addr)
+        user.update_last_login(ip_address=client_ip())
     except ValueError as e:
         return render(error=str(e))
     except Exception as e:
@@ -1256,7 +1400,7 @@ def _authorize_mfa_step(mfa_token: str, binding: str, render):
         raise _AuthorizeStepResponse(render(error='Your sign-in could not be verified. Please sign in again.'))
 
     mfa_method = user.mfa_method
-    ip_address = request.remote_addr
+    ip_address = client_ip()
 
     def code_page(error=None, message=None):
         return render(error=error, message=message, mfa_token=mfa_token,
@@ -1361,17 +1505,22 @@ def oauth_token():
     if not record or time.time() > record['expires']:
         return _token_error('invalid_grant', 'Code expired or invalid')
 
-    # Verify PKCE when a challenge was stored with the auth code.
-    # For public clients code_verifier is mandatory; for confidential clients it's optional.
+    # RFC 6749 §4.1.3: a redirect_uri sent here must match the one the code was issued for.
+    sent_redirect_uri = request.form.get('redirect_uri') or body.get('redirect_uri')
+    if sent_redirect_uri and sent_redirect_uri != record.get('redirect_uri'):
+        return _token_error('invalid_grant', 'redirect_uri does not match the authorization request')
+
+    # PKCE is mandatory for every code (see oauth_authorize). A code with no
+    # stored challenge predates that rule; refuse it rather than accept any verifier.
     stored_challenge = record.get('code_challenge', '')
-    if stored_challenge:
-        if not code_verifier:
-            return _token_error('invalid_grant', 'code_verifier required (PKCE)')
-        import base64
-        digest = hashlib.sha256(code_verifier.encode()).digest()
-        computed = base64.urlsafe_b64encode(digest).rstrip(b'=').decode()
-        if not hmac.compare_digest(computed, stored_challenge):
-            return _token_error('invalid_grant', 'PKCE verification failed')
+    if not stored_challenge:
+        return _token_error('invalid_grant', 'Code was issued without PKCE; authorize again')
+    if not code_verifier:
+        return _token_error('invalid_grant', 'code_verifier required (PKCE)')
+    digest = hashlib.sha256(code_verifier.encode()).digest()
+    computed = base64.urlsafe_b64encode(digest).rstrip(b'=').decode()
+    if not hmac.compare_digest(computed, stored_challenge):
+        return _token_error('invalid_grant', 'PKCE verification failed')
 
     return _issue_token_response(record['user_id'], client_id)
 

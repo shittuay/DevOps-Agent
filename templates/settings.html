@@ -62,10 +62,13 @@
         .account-facts div { display: flex; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border-subtle); overflow-wrap: anywhere; }
         .account-facts span { color: var(--text-secondary); }
         .security-box { margin-top: 20px; padding: 18px; border: 1px solid var(--border-subtle); border-radius: 10px; background: var(--bg-secondary); }
+        .danger-zone { margin-top: 32px; border-color: var(--danger, #dc3545); }
+        .danger-zone h3 { margin: 0 0 8px; font-size: 1rem; }
         .security-box p { margin-top: 0; }
         .backup-codes-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin: 12px 0; }
         .backup-codes-grid div { font-family: 'IBM Plex Mono', monospace; text-align: center; padding: 8px; border: 1px solid var(--border-subtle); border-radius: 8px; letter-spacing: 1px; }
-        .btn-danger { padding: 12px 20px; border-radius: 10px; border: 1px solid rgba(239, 68, 68, 0.4); background: rgba(239, 68, 68, 0.12); color: #ef4444; font-weight: 600; cursor: pointer; }
+        .btn-danger { padding: 12px 20px; border-radius: 10px; border: 1px solid rgba(239, 68, 68, 0.4); background: rgba(239, 68, 68, 0.12); color: #f87171; font-weight: 600; cursor: pointer; }
+        [data-theme="light"] .btn-danger { color: #b91c1c; }
         @media (max-width: 600px) { .profile-row { grid-template-columns: 1fr; } }
         .settings-section.tab-visible { display: block; }
 
@@ -395,7 +398,7 @@
 
         .btn-primary {
             background: var(--gradient-primary);
-            color: white;
+            color: var(--on-accent, #0a0e1a);
         }
 
         .btn-primary::before {
@@ -559,7 +562,7 @@
                 <a href="#learning" class="settings-tab" data-tab="learning"><i class="fa-solid fa-graduation-cap"></i> Learning</a>
                 <a href="#skills" class="settings-tab" data-tab="skills"><i class="fa-solid fa-wand-magic-sparkles"></i> Skills</a>
                 <a href="#api-keys" class="settings-tab" data-tab="api-keys"><i class="fa-solid fa-key"></i> API Keys</a>
-                <a href="/billing" class="settings-tab settings-tab-link"><i class="fa-solid fa-credit-card"></i> Billing &amp; credits <i class="fa-solid fa-arrow-up-right-from-square"></i></a>
+                {% if not ios_app %}<a href="/billing" class="settings-tab settings-tab-link"><i class="fa-solid fa-credit-card"></i> Billing &amp; credits <i class="fa-solid fa-arrow-up-right-from-square"></i></a>{% endif %}
                 <a href="/organizations/" class="settings-tab settings-tab-link"><i class="fa-solid fa-users"></i> Teams <i class="fa-solid fa-arrow-up-right-from-square"></i></a>
             </nav>
 
@@ -612,6 +615,45 @@
                     <div><span>Account ID</span>{{ user.id }}</div>
                     <div><span>Created</span>{{ user.created_at.strftime('%B %d, %Y') if user.created_at else 'N/A' }}</div>
                     {% if user.last_login %}<div><span>Last sign-in</span>{{ user.last_login.strftime('%B %d, %Y at %I:%M %p') }} UTC</div>{% endif %}
+                </div>
+
+                {% if ios_app %}
+                <div class="security-box" id="aiConsentBox">
+                    <h3>AI data sharing</h3>
+                    <p>To answer you, your messages and the results of the agent's actions are sent to AI services run by other companies. <a href="/privacy-policy">Details</a></p>
+                    <p data-aic-status>{{ 'Allowed.' if user.ai_consent_at else 'Not allowed.' }}</p>
+                    <p data-aic-error class="settings-notice" style="display:none;"></p>
+                    <button type="button" class="btn-secondary" data-aic-toggle>{{ 'Withdraw permission' if user.ai_consent_at else 'Allow' }}</button>
+                </div>
+                {% endif %}
+
+                <p class="privacy-link" style="margin:16px 0;"><a href="/privacy-policy">Privacy policy</a> &middot; what we collect and how deletion works</p>
+
+                <div class="security-box danger-zone" id="deleteAccountBox">
+                    <h3>Delete account</h3>
+                    <p>This permanently deletes your account, chats, saved cloud connections, approvals and settings, and cancels any paid plan. It does not touch anything in your cloud accounts. This can't be undone.</p>
+                    <div id="deleteAccountAlert" class="settings-notice" style="display:none;"></div>
+                    <div id="deleteAccountForm" style="display:none;">
+                        {% if user.sso_provider %}
+                        <div class="form-group">
+                            <label for="deleteAccountEmail">Type your email address</label>
+                            <input type="email" id="deleteAccountEmail" autocomplete="off">
+                        </div>
+                        {% else %}
+                        <div class="form-group">
+                            <label for="deleteAccountPassword">Password</label>
+                            <input type="password" id="deleteAccountPassword" autocomplete="current-password">
+                        </div>
+                        {% endif %}
+                        <div class="form-group">
+                            <label for="deleteAccountConfirm">Type DELETE to confirm</label>
+                            <input type="text" id="deleteAccountConfirm" autocomplete="off" autocapitalize="characters">
+                        </div>
+                    </div>
+                    <div class="button-group">
+                        <button type="button" class="btn-danger" id="deleteAccountBtn" onclick="deleteAccount()">Delete my account</button>
+                        <button type="button" class="btn-secondary" id="deleteAccountCancel" style="display:none;" onclick="deleteAccountCancel()">Cancel</button>
+                    </div>
                 </div>
             </div>
 
@@ -1309,12 +1351,12 @@
                     <h3 style="font-size: 0.9rem; color: var(--text-primary); margin: 0 0 14px;">Generate New Key</h3>
                     <div style="display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap;">
                         <div style="flex: 1; min-width: 180px;">
-                            <label style="font-size: 0.8rem; color: var(--text-secondary); display: block; margin-bottom: 6px;">Key Name</label>
+                            <label style="font-size: 0.8rem; color: var(--text-secondary); display: block; margin-bottom: 6px;" for="newKeyName">Key Name</label>
                             <input id="newKeyName" type="text" placeholder="e.g. CI pipeline, Monitoring script"
                                 style="width: 100%; padding: 9px 12px; background: var(--bg-primary); border: 1px solid var(--border-color); border-radius: 6px; color: var(--text-primary); font-size: 0.875rem; box-sizing: border-box;">
                         </div>
                         <div style="min-width: 130px;">
-                            <label style="font-size: 0.8rem; color: var(--text-secondary); display: block; margin-bottom: 6px;">Expires (days)</label>
+                            <label style="font-size: 0.8rem; color: var(--text-secondary); display: block; margin-bottom: 6px;" for="newKeyExpiry">Expires (days)</label>
                             <input id="newKeyExpiry" type="number" min="0" max="365" placeholder="0 = never"
                                 style="width: 100%; padding: 9px 12px; background: var(--bg-primary); border: 1px solid var(--border-color); border-radius: 6px; color: var(--text-primary); font-size: 0.875rem; box-sizing: border-box;">
                         </div>
@@ -1830,7 +1872,7 @@
                     list.innerHTML = channels.map(ch => `
                         <div style="display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; background: rgba(255,255,255,0.03); border: 1px solid var(--border-subtle); border-radius: 8px; margin-bottom: 8px;">
                             <div>
-                                <span style="font-weight: 500; color: var(--text-primary);">${ch.name}</span>
+                                <span style="font-weight: 500; color: var(--text-primary);">${_escBudget(ch.name)}</span>
                                 <span style="font-size: 0.75rem; padding: 2px 8px; border-radius: 4px; margin-left: 8px; background: ${ch.channel_type === 'slack' ? 'rgba(74,21,75,0.3)' : 'rgba(69,90,172,0.3)'}; color: var(--text-secondary);">${ch.channel_type}</span>
                                 ${ch.is_active ? '' : '<span style="font-size:0.75rem; color:var(--accent-warning); margin-left:8px;">paused</span>'}
                             </div>
@@ -2018,9 +2060,9 @@
                     };
                     keys.sort((a, b) => levels[b] - levels[a]);
                     keys.forEach(domain => {
-                        const pct = Math.min(100, levels[domain]);
+                        const pct = Math.max(0, Math.min(100, Number(levels[domain]) || 0));
                         const color = pct < 30 ? '#ef4444' : pct < 60 ? '#f59e0b' : '#22c55e';
-                        const label = domainLabels[domain] || domain.charAt(0).toUpperCase() + domain.slice(1);
+                        const label = _escBudget(domainLabels[domain] || domain.charAt(0).toUpperCase() + domain.slice(1));
                         const tier = pct < 30 ? 'Beginner' : pct < 60 ? 'Intermediate' : 'Advanced';
                         container.innerHTML += `
                             <div style="display:flex;align-items:center;gap:10px;">
@@ -2032,7 +2074,7 @@
                             </div>`;
                     });
                     if (data.session_count) {
-                        container.innerHTML += `<p style="color:var(--text-tertiary);font-size:0.8rem;margin-top:8px;">${data.session_count} learning session(s) completed</p>`;
+                        container.innerHTML += `<p style="color:var(--text-tertiary);font-size:0.8rem;margin-top:8px;">${Number(data.session_count) || 0} learning session(s) completed</p>`;
                     }
                 })
                 .catch(() => {});
@@ -2046,18 +2088,18 @@
                     container.innerHTML = '';
                     sessions.forEach(s => {
                         const date = s.created_at ? new Date(s.created_at).toLocaleDateString() : '';
-                        const topics = (s.topics_covered || []).join(', ');
-                        const duration = s.duration_minutes ? `${s.duration_minutes}m` : '';
+                        const topics = _escBudget((s.topics_covered || []).join(', '));
+                        const duration = s.duration_minutes ? `${Number(s.duration_minutes) || 0}m` : '';
                         container.innerHTML += `
                             <div style="padding:12px;background:var(--bg-secondary);border:1px solid var(--border-subtle);border-radius:8px;">
                                 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
                                     <span style="font-size:0.85rem;font-weight:600;color:var(--text-primary);">${topics || 'General DevOps'}</span>
                                     <span style="font-size:0.75rem;color:var(--text-tertiary);">${duration ? duration + ' &bull; ' : ''}${date}</span>
                                 </div>
-                                <p style="font-size:0.8rem;color:var(--text-secondary);margin:0 0 6px;line-height:1.4;">${s.summary || 'No summary available'}</p>
+                                <p style="font-size:0.8rem;color:var(--text-secondary);margin:0 0 6px;line-height:1.4;">${_escBudget(s.summary || 'No summary available')}</p>
                                 <div style="display:flex;gap:6px;flex-wrap:wrap;">
                                     ${s.was_sandbox ? '<span style="font-size:0.7rem;padding:2px 6px;background:rgba(99,102,241,0.15);color:#818cf8;border-radius:4px;">Sandbox</span>' : ''}
-                                    ${(s.key_lessons || []).slice(0,2).map(l => `<span style="font-size:0.7rem;padding:2px 6px;background:var(--bg-tertiary);color:var(--text-tertiary);border-radius:4px;">${l.substring(0,40)}${l.length > 40 ? '...' : ''}</span>`).join('')}
+                                    ${(s.key_lessons || []).slice(0,2).map(l => String(l)).map(l => `<span style="font-size:0.7rem;padding:2px 6px;background:var(--bg-tertiary);color:var(--text-tertiary);border-radius:4px;">${_escBudget(l.substring(0,40))}${l.length > 40 ? '...' : ''}</span>`).join('')}
                                 </div>
                             </div>`;
                     });
@@ -2089,7 +2131,7 @@
                                 <div style="flex:1;">
                                     <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
                                         <span style="font-size:0.9rem;font-weight:600;color:var(--text-primary);">${path.title}</span>
-                                        ${isRecommended ? '<span style="font-size:0.7rem;padding:2px 6px;background:var(--accent-primary);color:white;border-radius:4px;">Recommended</span>' : ''}
+                                        ${isRecommended ? '<span style="font-size:0.7rem;padding:2px 6px;background:var(--accent-primary);color: var(--on-accent, #0a0e1a);border-radius:4px;">Recommended</span>' : ''}
                                         <span style="font-size:0.7rem;padding:2px 6px;background:${levelColor}22;color:${levelColor};border-radius:4px;text-transform:capitalize;">${path.level}</span>
                                     </div>
                                     <p style="font-size:0.8rem;color:var(--text-secondary);margin:0;">${path.description}</p>
@@ -2482,6 +2524,49 @@
             btn.textContent = doneText;
             secAlert('Network error. Please try again.', false);
         });
+    }
+    function deleteAccountCancel() {
+        document.getElementById('deleteAccountForm').style.display = 'none';
+        document.getElementById('deleteAccountCancel').style.display = 'none';
+        document.getElementById('deleteAccountAlert').style.display = 'none';
+    }
+    async function deleteAccount() {
+        const form = document.getElementById('deleteAccountForm');
+        const alertBox = document.getElementById('deleteAccountAlert');
+        const btn = document.getElementById('deleteAccountBtn');
+        if (form.style.display === 'none') {
+            form.style.display = 'block';
+            document.getElementById('deleteAccountCancel').style.display = '';
+            return;
+        }
+        const pw = document.getElementById('deleteAccountPassword');
+        const em = document.getElementById('deleteAccountEmail');
+        const body = {confirm: document.getElementById('deleteAccountConfirm').value.trim()};
+        if (pw) body.password = pw.value;
+        if (em) body.email = em.value;
+        btn.disabled = true;
+        btn.textContent = 'Deleting...';
+        try {
+            const resp = await fetch('/api/account/delete', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify(body),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (resp.ok && data.success) {
+                window.location.href = data.redirect || '/login';
+                return;
+            }
+            alertBox.className = 'settings-notice err';
+            alertBox.textContent = data.error || 'Your account could not be deleted. Please try again.';
+            alertBox.style.display = 'block';
+        } catch (e) {
+            alertBox.className = 'settings-notice err';
+            alertBox.textContent = 'Could not reach the server. Please try again.';
+            alertBox.style.display = 'block';
+        }
+        btn.disabled = false;
+        btn.textContent = 'Delete my account';
     }
     function secDisable() {
         secPost('/api/2fa/disable', document.getElementById('disable2faPassword').value,

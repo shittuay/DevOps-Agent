@@ -21,6 +21,7 @@ class User(UserMixin, db.Model):
     created_at = db.Column(db.DateTime, default=utcnow)
     last_login = db.Column(db.DateTime)
     last_digest_sent_at = db.Column(db.DateTime)  # weekly digest email, one per week
+    security_checked_at = db.Column(db.DateTime)  # last AWS security check that read the account
     signup_source = db.Column(db.String(110))  # first-visit utm_source/ref or referring site
 
     # Profile settings
@@ -78,6 +79,9 @@ class User(UserMixin, db.Model):
 
     # Email preferences
     email_opt_out = db.Column(db.Boolean, default=False)
+
+    # When the user allowed their messages to be sent to the AI providers (asked in the iPhone app)
+    ai_consent_at = db.Column(db.DateTime, nullable=True)
 
     # SSO / federated identity (set when the account authenticates via an org IdP)
     sso_provider = db.Column(db.String(50), nullable=True)   # generic_oidc|google|azure|github
@@ -1885,6 +1889,49 @@ class OrganizationDomain(db.Model):
         return f'<OrganizationDomain {self.domain} org={self.organization_id}>'
 
 
+class SamlAssertionUse(db.Model):
+    """A SAML assertion that has already logged someone in.
+
+    A signed assertion is a bearer token until it expires. Recording its ID
+    (unique per issuing organization) makes each one single-use, across all
+    gunicorn workers, so a copy from browser history, a proxy log or a
+    shoulder-surfed POST can't sign in again. Rows are purged after expiry.
+    """
+    __tablename__ = 'saml_assertion_uses'
+    __table_args__ = (db.UniqueConstraint('organization_id', 'assertion_id',
+                                          name='uq_saml_assertion_use'),)
+
+    id = db.Column(db.Integer, primary_key=True)
+    organization_id = db.Column(db.Integer, db.ForeignKey('organizations.id'), nullable=False)
+    assertion_id = db.Column(db.String(255), nullable=False)
+    expires_at = db.Column(db.DateTime, nullable=False, index=True)
+    created_at = db.Column(db.DateTime, default=utcnow)
+
+
+class OrganizationInvitation(db.Model):
+    """A pending invitation to join an organization, bound to one email address.
+
+    Only a SHA-256 of the token is stored, so a database read can't be turned into
+    working invite links.
+    """
+    __tablename__ = 'organization_invitations'
+
+    id = db.Column(db.Integer, primary_key=True)
+    organization_id = db.Column(db.Integer, db.ForeignKey('organizations.id'), nullable=False, index=True)
+    email = db.Column(db.String(255), nullable=False)
+    role = db.Column(db.String(20), nullable=False, default='member')
+    token_hash = db.Column(db.String(64), unique=True, nullable=False)
+    invited_by = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=True)
+    created_at = db.Column(db.DateTime, default=utcnow)
+    expires_at = db.Column(db.DateTime, nullable=False)
+    accepted_at = db.Column(db.DateTime)
+    accepted_by = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=True)
+    revoked_at = db.Column(db.DateTime)
+
+    organization = db.relationship('Organization')
+    inviter = db.relationship('User', foreign_keys=[invited_by])
+
+
 class OrganizationMember(db.Model):
     """Organization membership"""
     __tablename__ = 'organization_members'
@@ -2871,6 +2918,19 @@ class AppNotification(db.Model):
         return f'<AppNotification {self.id} user={self.user_id} read={self.read}>'
 
 
+class PushDevice(db.Model):
+    """An iPhone (the DevOps Agent iOS app) registered for push notifications via APNs."""
+    __tablename__ = 'push_devices'
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False, index=True)
+    token = db.Column(db.String(200), unique=True, nullable=False)  # APNs device token (hex)
+    platform = db.Column(db.String(10), default='ios', nullable=False)
+    environment = db.Column(db.String(12), default='production', nullable=False)  # production | sandbox
+    created_at = db.Column(db.DateTime, default=utcnow)
+    last_seen_at = db.Column(db.DateTime, default=utcnow)
+
+
 class IncidentCorrelationGroup(db.Model):
     """Groups related incidents that fired within a short time window."""
     __tablename__ = 'incident_correlation_groups'
@@ -3134,21 +3194,33 @@ class ApprovalRequest(db.Model):
     approver_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=True)
     decided_at = db.Column(db.DateTime, nullable=True)
     approver_note = db.Column(db.Text, nullable=True)
-    execution_result = db.Column(db.JSON, nullable=True)
+    execution_result = db.Column(db.JSON, nullable=True)  # redacted copy; see approval_service._finish_run
     executed_at = db.Column(db.DateTime, nullable=True)
     created_at = db.Column(db.DateTime, default=utcnow)
+    # Fernet-encrypted {filename, content, content_type} the requester downloads
+    # once (a new key pair, a secret value). Cleared on download or expiry.
+    download_payload = db.Column(db.Text, nullable=True)
+    # Run bookkeeping (services/approval_worker.py). run_queued_at: handed to the
+    # worker service instead of a thread in the web process. run_started_at: the
+    # tool call began; a row with it set is never started again, even after a
+    # crash, so an action can't run twice. Nullable: added at startup.
+    run_queued_at = db.Column(db.DateTime, nullable=True)
+    run_started_at = db.Column(db.DateTime, nullable=True)
 
     requester = db.relationship('User', foreign_keys=[requester_id], backref=db.backref('approval_requests_made', cascade='all, delete-orphan'))
     approver_user = db.relationship('User', foreign_keys=[approver_id], backref='approval_requests_decided')
 
     def to_dict(self):
+        # Reviewers see these too, so credentials passed in or returned are masked
+        # (rows stored before results were redacted at write time included).
+        from services.secret_detector import redact_structure
         return {
             'id': self.id,
             'requester_id': self.requester_id,
             'requester_name': self.requester.username if self.requester else None,
             'conversation_id': self.conversation_id,
             'tool_name': self.tool_name,
-            'tool_input': self.tool_input,
+            'tool_input': redact_structure(self.tool_input),
             'risk_level': self.risk_level,
             'risk_reason': self.risk_reason,
             'status': self.status,
@@ -3157,9 +3229,10 @@ class ApprovalRequest(db.Model):
             'approver_name': self.approver_user.username if self.approver_user else None,
             'decided_at': (self.decided_at.isoformat() + 'Z') if self.decided_at else None,
             'approver_note': self.approver_note,
-            'execution_result': self.execution_result,
+            'execution_result': redact_structure(self.execution_result),
             'executed_at': (self.executed_at.isoformat() + 'Z') if self.executed_at else None,
             'created_at': self.created_at.isoformat() + 'Z',
+            'download_available': bool(self.download_payload),
         }
 
     def __repr__(self):

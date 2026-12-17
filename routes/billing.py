@@ -14,6 +14,7 @@ from models import (
 )
 from src.utils import get_logger
 from services.credit_service import CreditService
+from services.rbac import admin_required
 from src.utils.timeutils import utcnow
 
 try:
@@ -36,9 +37,16 @@ billing_bp = Blueprint('billing', __name__)
 # ==================== HELPERS ====================
 
 
+def _attached(rows) -> bool:
+    """False if any cached ORM row has left its session (g can outlive one: shared test contexts)."""
+    from sqlalchemy import inspect as sa_inspect
+    return all(not sa_inspect(r).detached for r in rows)
+
+
 def _get_active_tiers():
     """Get active subscription tiers, cached per-request in Flask g."""
-    if not hasattr(g, '_cached_tiers'):
+    cached = getattr(g, '_cached_tiers', None)
+    if cached is None or not _attached(cached):
         g._cached_tiers = SubscriptionTier.query.filter_by(is_active=True).all()
     return g._cached_tiers
 
@@ -52,7 +60,8 @@ def _get_ngn_prices():
 
 def _get_pack_configs():
     """Get credit pack config dict {product_key: NGNPriceConfig}, cached per-request in Flask g."""
-    if not hasattr(g, '_cached_pack_configs'):
+    cached = getattr(g, '_cached_pack_configs', None)
+    if cached is None or not _attached(cached.values()):
         rows = NGNPriceConfig.query.filter_by(product_type='credit_pack', is_active=True).all()
         g._cached_pack_configs = {r.product_key: r for r in rows}
     return g._cached_pack_configs
@@ -210,7 +219,7 @@ def get_subscription():
 
     except Exception as e:
         logger.error(f"Error retrieving subscription: {str(e)}", exc_info=True)
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': 'Something went wrong. Please try again.'}), 500
 
 
 @billing_bp.route('/api/subscription/tiers', methods=['GET'])
@@ -223,7 +232,7 @@ def get_subscription_tiers():
         })
     except Exception as e:
         logger.error(f"Error retrieving tiers: {str(e)}", exc_info=True)
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': 'Something went wrong. Please try again.'}), 500
 
 
 @billing_bp.route('/api/subscription/upgrade', methods=['POST'])
@@ -291,7 +300,7 @@ def create_subscription_checkout_session():
 
     except Exception as e:
         logger.error(f"Error creating checkout: {str(e)}", exc_info=True)
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': 'Something went wrong. Please try again.'}), 500
 
 
 # ==================== CREDITS API ====================
@@ -357,7 +366,7 @@ def create_credits_checkout_session():
 
     except Exception as e:
         logger.error(f"Error creating checkout: {str(e)}", exc_info=True)
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': 'Something went wrong. Please try again.'}), 500
 
 
 @billing_bp.route('/api/credits/packs', methods=['GET'])
@@ -439,6 +448,7 @@ def get_billing_prices():
 
 @billing_bp.route('/api/stripe/status', methods=['GET'])
 @login_required
+@admin_required
 def stripe_status():
     """Diagnostic endpoint to check Stripe configuration (no secrets exposed)."""
     try:
@@ -469,7 +479,8 @@ def stripe_status():
         status['all_configured'] = all_configured
         return jsonify(status)
     except Exception as e:
-        return jsonify({'error': str(e), 'endpoint': 'stripe_status'}), 500
+        logger.error(f"Stripe status check failed: {e}", exc_info=True)
+        return jsonify({'error': 'Stripe status check failed', 'endpoint': 'stripe_status'}), 500
 
 
 # ==================== USAGE API ====================
@@ -500,7 +511,7 @@ def get_usage_history():
 
     except Exception as e:
         logger.error(f"Error retrieving usage history: {str(e)}", exc_info=True)
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': 'Something went wrong. Please try again.'}), 500
 
 
 @billing_bp.route('/api/usage/stats', methods=['GET'])
@@ -543,7 +554,7 @@ def get_usage_stats():
 
     except Exception as e:
         logger.error(f"Error retrieving usage stats: {str(e)}", exc_info=True)
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': 'Something went wrong. Please try again.'}), 500
 
 
 # ==================== STRIPE WEBHOOK ====================

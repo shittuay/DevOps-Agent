@@ -71,6 +71,23 @@ def client(app):
     return c
 
 
+@pytest.fixture(autouse=True)
+def _no_change_notification_thread(monkeypatch):
+    """Keep change-request notifications off a background thread in tests.
+
+    The suite shares one SQLite connection (StaticPool). The notification thread's
+    app-context teardown rolls that connection back, and when it lands between the
+    next request's INSERT and COMMIT the new row vanishes: POST /api/changes then
+    500s with ObjectDeletedError. It failed CI twice on 2026-10-19. Production
+    (Postgres) gives each thread its own connection, so this is test-only.
+    """
+    try:
+        import routes.changes as changes_routes
+    except Exception:
+        return
+    monkeypatch.setattr(changes_routes, '_notify_change', lambda *a, **k: None)
+
+
 @pytest.fixture(scope='function')
 def db_session(app):
     """Yield the current db session; rollback uncommitted changes after each test."""
@@ -192,3 +209,35 @@ def test_subscription(app, test_user, db_session):
             db.session.commit()
     except Exception:
         db.session.rollback()
+
+
+@pytest.fixture(autouse=True)
+def _approval_runs_inline(monkeypatch):
+    """Approved actions run on a background thread in production; run them inline in tests.
+
+    The suite shares one in-memory SQLite connection, so a real second thread
+    writing to it would be flaky. tests/test_approval_background_run.py covers
+    the deferred behaviour by capturing the job instead of running it.
+    """
+    try:
+        from services import approval_service
+    except Exception:
+        return
+
+    def _inline(fn):
+        fn()
+        _expire_approval_rows()  # the job wrote through its own session
+
+    monkeypatch.setattr(approval_service, '_start_background', _inline)
+
+
+def _expire_approval_rows():
+    """Reload ApprovalRequest rows a background job changed through its own session.
+
+    Only these: expire_all() on the suite's shared session would also expire
+    leftovers from earlier tests whose rows were since bulk-deleted.
+    """
+    from models import db, ApprovalRequest
+    for obj in list(db.session.identity_map.values()):
+        if isinstance(obj, ApprovalRequest):
+            db.session.expire(obj)

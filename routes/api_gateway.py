@@ -1,6 +1,7 @@
 """
 API Gateway Routes
 """
+from src.utils.client_ip import client_ip
 from flask import Blueprint, render_template, request, jsonify, flash, redirect, url_for
 from flask_login import login_required, current_user
 from functools import wraps
@@ -20,14 +21,42 @@ _WEBHOOK_EVENTS = [
 ]
 
 
-def api_key_required(f):
-    """Decorator to validate API key and inject X-RateLimit-* headers."""
+def _wants_json() -> bool:
+    """True for the pages' fetch() calls (Accept */* or JSON), False for a browser form post."""
+    return request.accept_mimetypes.best_match(['application/json', 'text/html']) == 'application/json'
+
+
+def _api_key_from_request():
+    """X-API-Key or Authorization: Bearer. Never the query string: a key in a
+    URL lands in proxy and access logs and browser history."""
+    key = request.headers.get('X-API-Key')
+    if not key:
+        auth = request.headers.get('Authorization', '')
+        if auth.startswith('Bearer '):
+            key = auth[7:].strip()
+    return key or None
+
+
+def api_key_required(capability: str):
+    """Validate the API key, its scope for ``capability`` and its IP allow-list,
+    then inject X-RateLimit-* headers. Capabilities: read, agent, execute
+    (see services.api_key_service.key_grants)."""
+    def decorator(f):
+        return _api_key_checked(f, capability)
+    return decorator
+
+
+def _api_key_checked(f, capability: str):
     @wraps(f)
     def decorated_function(*args, **kwargs):
         from services.api_gateway import APIGatewayService
+        from services.api_key_service import key_allows, key_ip_allowed
 
-        api_key = request.headers.get('X-API-Key') or request.args.get('api_key')
+        api_key = _api_key_from_request()
         if not api_key:
+            if request.args.get('api_key'):
+                return jsonify({'error': 'Send the API key in the X-API-Key header, not the URL',
+                                'docs': '/developers'}), 401
             return jsonify({'error': 'API key required', 'docs': '/developers'}), 401
 
         service = APIGatewayService()
@@ -35,6 +64,11 @@ def api_key_required(f):
 
         if not key_record:
             return jsonify({'error': 'Invalid API key', 'docs': '/developers'}), 401
+        if not key_ip_allowed(key_record, client_ip()):
+            return jsonify({'error': 'This API key is not allowed from your IP address'}), 403
+        if not key_allows(key_record, capability):
+            return jsonify({'error': f"This API key's scopes do not allow '{capability}'",
+                            'scopes': list(key_record.scopes or [])}), 403
 
         allowed, rate_info = service.check_rate_limit(key_record)
         if not allowed:
@@ -130,11 +164,10 @@ def revoke_key(key_id):
     from services.api_gateway import APIGatewayService
     service = APIGatewayService()
 
-    if service.revoke_api_key(key_id, current_user.id):
-        flash('API key revoked.', 'success')
-    else:
-        flash('Failed to revoke API key.', 'error')
-
+    ok = service.revoke_api_key(key_id, current_user.id)
+    if _wants_json():
+        return jsonify({'success': ok}) if ok else (jsonify({'success': False, 'error': 'API key not found'}), 404)
+    flash('API key revoked.' if ok else 'Failed to revoke API key.', 'success' if ok else 'error')
     return redirect(url_for('api_gateway.list_keys'))
 
 
@@ -189,11 +222,10 @@ def toggle_webhook(webhook_id):
     from services.api_gateway import APIGatewayService
     service = APIGatewayService()
 
-    if service.toggle_webhook(webhook_id, current_user.id):
-        flash('Webhook status updated.', 'success')
-    else:
-        flash('Failed to update webhook.', 'error')
-
+    ok = bool(service.toggle_webhook(webhook_id, current_user.id))
+    if _wants_json():
+        return jsonify({'success': ok}) if ok else (jsonify({'success': False, 'error': 'Webhook not found'}), 404)
+    flash('Webhook status updated.' if ok else 'Failed to update webhook.', 'success' if ok else 'error')
     return redirect(url_for('api_gateway.list_webhooks'))
 
 
@@ -204,11 +236,10 @@ def delete_webhook(webhook_id):
     from services.api_gateway import APIGatewayService
     service = APIGatewayService()
 
-    if service.delete_webhook(webhook_id, current_user.id):
-        flash('Webhook deleted.', 'success')
-    else:
-        flash('Failed to delete webhook.', 'error')
-
+    ok = bool(service.delete_webhook(webhook_id, current_user.id))
+    if _wants_json():
+        return jsonify({'success': ok}) if ok else (jsonify({'success': False, 'error': 'Webhook not found'}), 404)
+    flash('Webhook deleted.' if ok else 'Failed to delete webhook.', 'success' if ok else 'error')
     return redirect(url_for('api_gateway.list_webhooks'))
 
 
@@ -220,11 +251,19 @@ def test_webhook(webhook_id):
     service = APIGatewayService()
 
     result = service.test_webhook(webhook_id, current_user.id)
-    if result.get('success'):
+    ok = bool(result.get('success'))
+    if ok:
+        message = None
+    elif result.get('status_code'):
+        message = f"The endpoint answered HTTP {result['status_code']}."
+    else:
+        message = result.get('error') or 'The test delivery failed.'
+    if _wants_json():
+        return jsonify({'success': ok, 'status_code': result.get('status_code'), 'error': message})
+    if ok:
         flash('Test webhook delivered successfully!', 'success')
     else:
-        flash(f'Webhook test failed: {result.get("error")}', 'error')
-
+        flash(f'Webhook test failed: {message}', 'error')
     return redirect(url_for('api_gateway.list_webhooks'))
 
 
@@ -272,7 +311,7 @@ def _resource_json(r, detail: bool = False) -> dict:
 
 # External API endpoints (for SDK/external use)
 @api_gateway_bp.route('/v1/resources', methods=['GET'])
-@api_key_required
+@api_key_required('read')
 def api_list_resources():
     """External API: List resources"""
     from models import InfrastructureResource
@@ -285,7 +324,7 @@ def api_list_resources():
 
 
 @api_gateway_bp.route('/v1/resources/<resource_id>', methods=['GET'])
-@api_key_required
+@api_key_required('read')
 def api_get_resource(resource_id):
     """External API: Get resource details"""
     from models import InfrastructureResource
@@ -302,7 +341,7 @@ def api_get_resource(resource_id):
 
 
 @api_gateway_bp.route('/v1/analytics/costs', methods=['GET'])
-@api_key_required
+@api_key_required('read')
 def api_get_costs():
     """External API: Get cost data"""
     from services.analytics_service import AnalyticsService
@@ -334,7 +373,7 @@ def api_health():
 
 
 @api_gateway_bp.route('/v1/conversations', methods=['GET'])
-@api_key_required
+@api_key_required('read')
 def api_list_conversations():
     """List the authenticated user's API conversations.
 
@@ -381,7 +420,7 @@ def api_list_conversations():
 
 
 @api_gateway_bp.route('/v1/tools', methods=['GET'])
-@api_key_required
+@api_key_required('read')
 def api_list_tools():
     """List all available DevOps tools.
 
@@ -420,7 +459,7 @@ def api_list_tools():
 
 
 @api_gateway_bp.route('/v1/execute', methods=['POST'])
-@api_key_required
+@api_key_required('execute')
 def api_execute_tool():
     """Execute a specific DevOps tool directly (no AI layer).
 
@@ -550,7 +589,7 @@ def api_execute_tool():
 
 
 @api_gateway_bp.route('/v1/agent/stream', methods=['POST'])
-@api_key_required
+@api_key_required('agent')
 def api_agent_stream():
     """Stream an agent response via Server-Sent Events.
 
@@ -643,6 +682,8 @@ def api_agent_stream():
     prefs = UserPreferences.query.filter_by(user_id=user_id).first()
     prefs_provider = getattr(prefs, 'preferred_model_provider', None) if prefs else None
     model_config = resolve_model_with_preference(tier_name, prefs_provider)
+    from services.agent_preferences import agent_preferences
+    preferences_context, sandbox_active = agent_preferences(prefs)
 
     def generate():
         from services.secret_detector import redact_secrets, StreamingRedactor
@@ -655,6 +696,8 @@ def api_agent_stream():
                 user_id=user_id,
                 provider=model_config.provider if model_config.provider == 'kimi' else None,
                 model_override=model_config.model,
+                user_preferences_context=preferences_context,
+                sandbox_mode=sandbox_active,
             ):
                 if isinstance(chunk, dict):
                     if chunk.get('type') == 'tool_use':
@@ -707,7 +750,7 @@ def api_agent_stream():
 
 
 @api_gateway_bp.route('/v1/agent', methods=['POST'])
-@api_key_required
+@api_key_required('agent')
 def api_agent():
     """
     Developer REST API — run an agent query programmatically.
@@ -817,6 +860,8 @@ def api_agent():
 
     model_config = resolve_model_with_preference(tier_name, prefs_provider)
     provider = model_config.provider
+    from services.agent_preferences import agent_preferences
+    preferences_context, sandbox_active = agent_preferences(prefs)
 
     try:
         response_text = agent_instance.process_message_isolated(
@@ -825,6 +870,8 @@ def api_agent():
             user_id=user_id,
             provider=provider if provider == 'kimi' else None,
             model_override=model_config.model,
+            user_preferences_context=preferences_context,
+            sandbox_mode=sandbox_active,
         )
         from services.secret_detector import redact_secrets
         response_text = redact_secrets(response_text)

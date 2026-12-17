@@ -1,0 +1,40 @@
+[Unit]
+Description=DevOps Agent (home PC, WSL)
+After=network-online.target postgresql.service
+Wants=network-online.target
+Requires=postgresql.service
+
+[Service]
+User=devopsagent
+Group=devopsagent
+WorkingDirectory=/var/www/devops-agent
+Environment="PATH=/var/www/devops-agent/venv/bin:/usr/bin:/usr/local/bin:/bin"
+Environment="GIT_PYTHON_GIT_EXECUTABLE=/usr/bin/git"
+Environment="PROMETHEUS_MULTIPROC_DIR=/var/www/devops-agent/prometheus_multiproc"
+# The app's own AWS identity (customer AssumeRole, Secrets Manager, backups) comes
+# from this user's ~/.aws/credentials. On EC2 it came from the instance role.
+Environment="AWS_DEFAULT_REGION=us-east-1"
+EnvironmentFile=/var/www/devops-agent/.env
+ExecStartPre=/bin/rm -rf /var/www/devops-agent/prometheus_multiproc
+ExecStartPre=/bin/mkdir -p /var/www/devops-agent/prometheus_multiproc
+# Bound to localhost only: cloudflared, running on this same machine, is the only
+# way in. Same flags as the EC2 unit (devops-agent.service in the repo root).
+ExecStart=/var/www/devops-agent/venv/bin/gunicorn \
+  --config /var/www/devops-agent/gunicorn.conf.py \
+  --worker-class gthread \
+  --workers 3 \
+  --threads 8 \
+  --bind 127.0.0.1:8000 \
+  --timeout 900 \
+  --graceful-timeout 300 \
+  --keep-alive 5 \
+  --log-level info \
+  --access-logfile /var/log/devops-agent-access.log \
+  --error-logfile /var/log/devops-agent-error.log \
+  app:app
+Restart=always
+RestartSec=10
+TimeoutStopSec=330
+
+[Install]
+WantedBy=multi-user.target

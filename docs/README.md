@@ -22,6 +22,7 @@
 | [execution-integrity.md](execution-integrity.md) | Read-back verification, audit trail and IaC fallback |
 | [governance-refactor.md](governance-refactor.md) | Declared tool capabilities |
 | [aws-account-migration.md](aws-account-migration.md) | Moving the platform AWS account |
+| [home-pc-migration.md](home-pc-migration.md) | Running the site from a Windows PC at home (WSL + Cloudflare Tunnel) |
 | [DATABASE_BACKUP.md](DATABASE_BACKUP.md) | Production database backups |
 | [sonarqube.md](sonarqube.md) | Static analysis setup and findings not to auto-fix |
 

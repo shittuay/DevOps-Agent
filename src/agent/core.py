@@ -18,6 +18,7 @@ from .prompt_cache import (
     build_volatile_tail,
     apply_message_breakpoint,
 )
+from . import claude_request
 from src.utils.timeutils import utcnow
 
 
@@ -251,6 +252,17 @@ def _redact_dict(d: Any) -> Any:
     return out
 
 
+def _stored_change_result(tool_name: str, result: Any, tool_input: Any = None) -> Any:
+    """The copy of a tool result an InfrastructureChange row keeps."""
+    from services.secret_detector import discloses_secret, redact_structure
+    if isinstance(result, dict):
+        if discloses_secret(tool_name, tool_input) and result.get('success') is not False:
+            result = {k: result[k] for k in ('success', 'message', '_verification') if k in result}
+        else:
+            result = {k: v for k, v in result.items() if k != 'download_file'}
+    return redact_structure(result)
+
+
 def _is_creating_tool(tool_name: str) -> bool:
     """True when a tool brings a new cloud resource into existence."""
     name = (tool_name or '').lower()
@@ -307,8 +319,14 @@ _ACTION_FAMILIES = tuple(
             'create',
             re.compile(r'\b(?:create|creating|launch|launching|provision|provisioning|'
                        r'spin\s*up|deploy|deploying)\b', re.IGNORECASE),
+            # In-progress phrasing counts: "Cluster creation is now in progress. The
+            # state is CREATING" was reported with nothing run (2026-10-19).
             re.compile(r'\b(?:created|launched|provisioned|deployed)\b'
-                       r'|\bis\s+(?:now\s+)?live\b', re.IGNORECASE),
+                       r'|\bis\s+(?:now\s+)?live\b'
+                       r'|\b(?:creation|provisioning|deployment|launch)\s+(?:is|has)\s+(?:now\s+)?'
+                       r'(?:started|begun|in\s+progress|underway)\b'
+                       r'|\b(?:is|are)\s+(?:now\s+)?(?:creating|provisioning|launching)\b'
+                       r'|\b(?:state|status)\b[^.\n|]{0,15}\bcreating\b', re.IGNORECASE),
             ('create_', 'launch_', 'run_', 'provision_', 'deploy_', 'trigger_',
              'apply_', 'docker_compose_up', 'docker_build_image'),
         ),
@@ -316,7 +334,11 @@ _ACTION_FAMILIES = tuple(
             'destroy',
             re.compile(r'\b(?:delete|deleting|terminate|terminating|destroy|destroying|'
                        r'remove|removing|tear\s*down)\b', re.IGNORECASE),
-            re.compile(r'\b(?:deleted|terminated|destroyed|removed|torn\s+down)\b',
+            re.compile(r'\b(?:deleted|terminated|destroyed|removed|torn\s+down)\b'
+                       r'|\b(?:deletion|termination|teardown)\s+(?:is|has)\s+(?:now\s+)?'
+                       r'(?:started|begun|in\s+progress|underway)\b'
+                       r'|\b(?:is|are)\s+(?:now\s+)?(?:deleting|terminating)\b'
+                       r'|\b(?:state|status)\b[^.\n|]{0,15}\b(?:deleting|shutting-down)\b',
                        re.IGNORECASE),
             ('delete_', 'terminate_', 'destroy_', 'remove_', 'purge_', 'drop_',
              'deregister_', 'manage_ec2_instance', 'manage_vm',
@@ -347,19 +369,22 @@ _ACTION_FAMILIES = tuple(
 
 
 def _latest_user_text(messages: list) -> str:
-    """Text of the most recent user message, flattening Anthropic block content."""
+    """Text of the most recent user message, flattening Anthropic block content.
+
+    Anthropic tool results arrive as user messages with no text blocks; those are
+    skipped, so on the Claude path this is what the person actually typed.
+    """
     for msg in reversed(messages or []):
         if msg.get('role') != 'user':
             continue
         content = msg.get('content', '') or ''
-        if isinstance(content, str):
-            return content
         if isinstance(content, list):
-            return '\n'.join(
+            content = '\n'.join(
                 b.get('text', '') for b in content
                 if isinstance(b, dict) and b.get('type') == 'text'
             )
-        return ''
+        if isinstance(content, str) and content.strip():
+            return content
     return ''
 
 
@@ -434,6 +459,123 @@ _FABRICATED_ACTION_REPLACEMENT = (
     "be reachable for your account — check that your cloud credentials are "
     "connected under Settings."
 )
+
+# Follow-ups ("okay", "this is the role: X") carry no action verb of their own, so
+# _fabricated_action_claim never looked at them; the request lives in an earlier
+# message. The history-based check appends this note instead of replacing the reply:
+# the resource may really have been created in an earlier turn, and this stays true.
+_UNVERIFIED_ACTION_NOTE = (
+    "\n\n---\n**Note:** no tool that creates, deletes or changes resources ran in this "
+    "reply. If the text above says something was just created, started or deleted, that "
+    "did not happen in this reply. Check the Approvals page for anything still waiting, "
+    "or ask me to check its current state."
+)
+
+_FOLLOWUP_HISTORY_TURNS = 3
+_READ_REQUEST_RE = re.compile(
+    r'\?|\b(?:list|show|get|describe|check|status|what|which|how|why|when|where)\b',
+    re.IGNORECASE,
+)
+
+
+def _prior_user_texts(messages: list, limit: int = _FOLLOWUP_HISTORY_TURNS) -> list:
+    """Text of the user messages before the latest one, newest first."""
+    texts = []
+    for msg in reversed(messages or []):
+        if msg.get('role') != 'user':
+            continue
+        content = msg.get('content', '') or ''
+        if isinstance(content, list):
+            content = '\n'.join(b.get('text', '') for b in content
+                                if isinstance(b, dict) and b.get('type') == 'text')
+        if isinstance(content, str) and content.strip():
+            texts.append(content)
+    return texts[1:limit + 1]
+
+
+def _unverified_followup_claim(
+    messages: list,
+    response_text: str,
+    executed_tools: list,
+    sandbox_mode: bool = False,
+) -> bool:
+    """True when a follow-up reply claims a mutation that no tool performed this turn.
+
+    Only for follow-ups: the latest message names no action and asks nothing, and an
+    action was requested in one of the previous few user messages.
+    """
+    if sandbox_mode or not response_text:
+        return False
+    current = _latest_user_text(messages)
+    if _READ_REQUEST_RE.search(current) or any(r.search(current) for _, r, _, _ in _ACTION_FAMILIES):
+        return False
+    earlier = '\n'.join(_prior_user_texts(messages))
+    return _fabricated_action_claim(earlier, response_text, executed_tools, sandbox_mode)
+
+
+# approval_service._result_message saves an approved run's outcome to the chat as
+# "**Confirmed by you.** <summary>" or "**Approval granted** by <name>. <summary>",
+# then "Details (<tool_name>):". A failed or cut-off run's summary says so.
+_APPROVAL_RESULT_RE = re.compile(
+    r'^\*\*(?:Confirmed by you\.|Approval granted)\*\*(?P<head>[^\n]*)'
+    r'[\s\S]*?\nDetails \((?P<tool>[a-z0-9_]+)\):',
+    re.MULTILINE,
+)
+
+
+def _approved_tools_in_history(messages: list) -> list:
+    """Tools that ran successfully through an approval earlier in this conversation.
+
+    Those runs happen outside any reply, so _last_tools_used never sees them. Without
+    this, asking "did you create the instance?" after confirming a create replaced the
+    agent's correct "yes" with "nothing was created" (2026-12-14).
+    """
+    tools = []
+    for msg in messages or []:
+        if msg.get('role') != 'assistant':
+            continue
+        content = msg.get('content', '') or ''
+        if isinstance(content, list):
+            content = '\n'.join(b.get('text', '') for b in content
+                                if isinstance(b, dict) and b.get('type') == 'text')
+        if not isinstance(content, str):
+            continue
+        for match in _APPROVAL_RESULT_RE.finditer(content):
+            head = match.group('head')
+            if ' failed: ' in head or 'cut off' in head:
+                continue
+            tools.append(match.group('tool'))
+    return tools
+
+
+def _substantiating_tools(messages: list, executed_tools: list) -> list:
+    """Tools run this turn plus those run through an approval earlier in the conversation."""
+    return list(executed_tools or []) + _approved_tools_in_history(messages)
+
+
+def _action_claim_verdict(messages: list, response_text: str, executed_tools: list,
+                          sandbox_mode: bool = False) -> str:
+    """'replace', 'note' or '' for a finished reply on the Claude paths.
+
+    The Kimi paths call the two checks inline; Claude had neither until 2026-10-19.
+    """
+    executed_tools = _substantiating_tools(messages, executed_tools)
+    current = _latest_user_text(messages)
+    claimed = _fabricated_action_claim(current, response_text, executed_tools, sandbox_mode)
+    if claimed:
+        return 'replace'
+    followup = _unverified_followup_claim(messages, response_text, executed_tools, sandbox_mode)
+    return 'note' if followup else ''
+
+
+# The app streams these markers itself while real tools run, and they are saved with
+# the reply. Replayed as history, the model copies them, which _STRONG_HALLUCINATION_PATTERNS
+# then reads as fabrication and replaces a real answer (2026-10-19).
+_SYSTEM_MARKER_RE = re.compile(r'\n*_\[Executing tool\.\.\.\]_\n*')
+
+
+def _strip_system_markers(text: str) -> str:
+    return _SYSTEM_MARKER_RE.sub('\n\n', text or '')
 
 
 def _json_default(obj):
@@ -676,6 +818,7 @@ Cost Optimization:
 - A RESPONSE IS NOT SUCCESS. A reply on a port means the port is open and something is listening — nothing more. A non-2xx/3xx status (404, 403, 502, 503), or `matched_expected: false`, means the port is open but the app is misconfigured, still starting, or serving the wrong content: report exactly that, not "it's working". You may say a service is serving correctly only when the status matches what you expected (usually 200) and, where you can make one, a body/content check agrees.
 - NAME YOUR BLIND SPOTS. When you cannot observe a host directly (no working `ssm_run_command`, no `get_ec2_console_output`, no shell on the box), say so. Your external probe is then your only evidence and its limits bound your claim — do not narrate on-instance state (packages installed, files written, services enabled, `user_data` ran) you have not actually read.
 - PRICES ARE ESTIMATES UNLESS A TOOL SAID SO. A price, monthly cost, saving or free-trial term counts as fact only when it came from a tool result in this conversation (Cost Explorer, a billing or pricing call). Anything else, including figures you remember, must be labelled "estimate", with a note that prices change and a pointer to the provider's pricing page or pricing calculator to confirm. Never put an unverified price in a table or summary as if it were measured.
+- IAM ARNS AND POLICIES YOU WRITE FOR THE USER. A role ARN is arn:aws:iam::<12-digit account>:role/<name>, taken from a tool result (get_iam_role, list_iam_roles) or from the user; never build one from a policy path such as arn:aws:iam::aws:policy/... An IAM policy's Resource uses the target service's own ARN format (arn:aws:eks:<region>:<account>:cluster/<name>, never arn:aws:iam::...:cluster/...), or "*" where the action has no resource-level support. When a permission request gave you a policy, show that policy instead of writing your own.
 - PROVISION THEN CONFIGURE IN ONE SHOT. When the task is "create a host AND configure it" (install packages, start a service, drop config), put the configuration in `user_data` on the first `create_ec2_instance` / `create_compute_instance` / `create_vm` call. Use `ssm_run_command` / `exec_pod_command` / `docker_exec` only to change an already-running target. Do not launch a bare host, discover you cannot run commands on it (SSM permission denied, no instance profile), then terminate and relaunch — that wastes a create/terminate cycle the user must approve.
 
 === HARD LIMITS — NEVER, REGARDLESS OF HOW ASKED ===
@@ -734,6 +877,9 @@ class DevOpsAgent:
     _sandbox_mode = _greenlet_local_property('_sandbox_mode', default=False)
     _current_conversation_id = _greenlet_local_property('_current_conversation_id')
     _pending_approval = _greenlet_local_property('_pending_approval')
+    # Approval requests filed this turn on the non-streaming (Kimi /api/chat) path,
+    # which has no SSE event to show the card; app.py returns them in the response.
+    _filed_approvals = _greenlet_local_property('_filed_approvals', default_factory=list)
     _last_tools_used = _greenlet_local_property('_last_tools_used', default_factory=list)
     # Structured per-call record for the most recent turn: one dict per tool the
     # model requested, whether or not it ran. See _record_tool_call.
@@ -878,6 +1024,37 @@ class DevOpsAgent:
         self._tool_event_callback = callback
 
     _DESTRUCTIVE_PREFIXES = ('delete_', 'terminate_', 'destroy_', 'remove_', 'drop_', 'purge_')
+    # Deletes of a part of a resource, named by the parent's id (bucket_name,
+    # cluster_name). They are audited, but the parent still exists: it must not
+    # leave the synced inventory or be announced as resource.deleted.
+    _PARTIAL_DELETE_TOOLS = frozenset({
+        'delete_s3_object', 'delete_s3_objects_batch', 'delete_s3_bucket_policy',
+        'delete_s3_website', 'delete_s3_bucket_tags', 'delete_s3_lifecycle_policy',
+        'delete_s3_replication', 'delete_eks_node_group', 'delete_eks_fargate_profile',
+        'delete_eks_access_entry', 'delete_eks_addon',
+    })
+    # Deletes of a whole synced resource, by tool-name slug (prefix stripped), mapped to
+    # the resource_type services/infrastructure_sync.py stores. Only these purge the
+    # synced inventory. Any other destructive tool (delete_s3_object,
+    # delete_s3_bucket_policy, delete_eks_node_group, delete_rds_snapshot...) removes
+    # part of, or something attached to, a resource; it is recorded under its own slug
+    # so it can never match, and purge, the parent's inventory row (2026-12-13).
+    _INVENTORY_DELETE_TYPES = {
+        'ec2_instance': 'ec2', 'ec2_instances': 'ec2',
+        's3_bucket': 's3',
+        'rds_instance': 'rds',
+        'security_group': 'security_group',
+        'dynamodb_table': 'dynamodb',
+        'cloudwatch_alarm': 'cloudwatch_alarm',
+        'load_balancer': 'load_balancer',
+        'ebs_volume': 'ebs',
+        'elasticache_cluster': 'elasticache',
+        'lambda_function': 'lambda',
+        'sns_topic': 'sns',
+        'sqs_queue': 'sqs',
+        'ecs_service': 'ecs',
+        'cloudfront_distribution': 'cloudfront',
+    }
 
     def _audit_infrastructure_change(self, tool_name: str, tool_input: dict, result: dict) -> None:
         """
@@ -925,6 +1102,16 @@ class DevOpsAgent:
                 tool_input.get('cluster_name') or
                 tool_input.get('function_name') or
                 tool_input.get('resource_id') or
+                # Before 2026-12-11 these were missing, so deleting a security
+                # group, volume, table, load balancer, topic or queue was audited
+                # with no resource id and never left the synced inventory.
+                tool_input.get('group_id') or
+                tool_input.get('volume_id') or
+                tool_input.get('table_name') or
+                tool_input.get('load_balancer_arn') or
+                tool_input.get('topic_arn') or
+                tool_input.get('queue_url') or
+                tool_input.get('cluster_id') or
                 tool_input.get('name') or
                 (tool_input.get('instance_ids') or [''])[0]  # terminate_ec2_instances uses a list
             )
@@ -943,8 +1130,8 @@ class DevOpsAgent:
                     slug = tool_name
                     for prefix in self._DESTRUCTIVE_PREFIXES:
                         slug = slug.replace(prefix, '', 1)
-                    # slug is now e.g. 'ec2_instance', 'rds_instance', 's3_bucket'
-                    resource_type = slug.split('_')[0]
+                    # slug is now e.g. 'ec2_instance', 's3_bucket', 's3_object'.
+                    resource_type = self._INVENTORY_DELETE_TYPES.get(slug, slug)
             elif is_manage_update:
                 action_type = 'update'
                 resource_type = 'ec2'
@@ -1034,22 +1221,24 @@ class DevOpsAgent:
                 approval_comment='Confirmed by user in chat',
                 approved_at=utcnow(),
                 executed_at=utcnow(),
-                execution_result=result,
+                # Shown on /changes and kept indefinitely: a create can return
+                # a private key or secret access key, so store it redacted.
+                execution_result=_stored_change_result(tool_name, result, tool_input),
             )
             db.session.add(change)
 
             # Also purge from the sync list (delete only — a create doesn't
             # remove anything from the user's synced inventory).
-            if resource_id and is_destructive:
-                InfrastructureResource.query.filter_by(
-                    user_id=user_id,
-                    resource_type=resource_type,
-                    resource_id=resource_id,
-                ).delete()
+            is_partial = tool_name in self._PARTIAL_DELETE_TOOLS
+            if is_partial:
+                change_details['parent_resource_id'] = resource_id
+            if resource_id and is_destructive and not is_partial:
+                self._purge_synced_resource(user_id, resource_type, resource_id,
+                                            region=tool_input.get('region'))
 
             db.session.commit()
             self.logger.info(f"Audit log created for chat {action_type}: {tool_name} / {resource_id}")
-            if action_type in ('create', 'delete'):
+            if action_type in ('create', 'delete') and not is_partial:
                 try:
                     from services.api_gateway import dispatch_webhook_event
                     dispatch_webhook_event(user_id, f'resource.{action_type}d', {
@@ -1061,7 +1250,64 @@ class DevOpsAgent:
                 except Exception as e:
                     self.logger.warning(f"Webhook dispatch skipped for {tool_name}: {e}")
         except Exception as e:
+            # Roll back, or the failed transaction poisons the shared session and
+            # the caller's next commit fails too (the approval path then never
+            # records its result; 2026-12-11).
+            try:
+                from models import db
+                db.session.rollback()
+            except Exception:
+                pass
             self.logger.warning(f"Failed to create audit log for {tool_name}: {e}")
+
+    @staticmethod
+    def _synced_rows_for(user_id, resource_type, resource_id, region=None) -> list:
+        """Inventory rows a delete tool's identifier refers to.
+
+        The sync stores ARNs for Lambda, DynamoDB, SQS and ElastiCache, while their
+        delete tools take a name, table name, queue URL or cluster id, so an exact
+        match never found them and the deleted resource stayed on the Dashboard.
+        Without an exact match, an ARN whose last ':'/'/' segment is the tool's name
+        matches (in the tool's region when it gave one).
+        """
+        from models import InfrastructureResource
+
+        exact = InfrastructureResource.query.filter_by(
+            user_id=user_id, resource_type=resource_type, resource_id=resource_id).all()
+        if exact:
+            return exact
+        short = str(resource_id).rstrip('/').rsplit('/', 1)[-1]
+        if not short:
+            return []
+        rows = InfrastructureResource.query.filter_by(
+            user_id=user_id, resource_type=resource_type).all()
+        return [r for r in rows
+                if (r.resource_id or '').startswith('arn:')
+                and re.split(r'[:/]', r.resource_id)[-1] == short
+                and (not region or not r.region or r.region == region)]
+
+    @staticmethod
+    def _purge_synced_resource(user_id, resource_type, resource_id, region=None) -> None:
+        """Remove a deleted resource from the synced inventory.
+
+        Cost recommendations, security findings and alerts reference the row by
+        foreign key, so deleting it alone raised ForeignKeyViolation. Pending
+        recommendations for a resource that no longer exists are dropped; findings
+        and alerts are kept as history with the link cleared.
+        """
+        from models import db, InfrastructureResource, CostOptimization, SecurityFinding, Alert
+
+        ids = [r.id for r in DevOpsAgent._synced_rows_for(
+            user_id, resource_type, resource_id, region)]
+        if not ids:
+            return
+        CostOptimization.query.filter(
+            CostOptimization.resource_id.in_(ids)).delete(synchronize_session=False)
+        for model in (SecurityFinding, Alert):
+            model.query.filter(model.resource_id.in_(ids)).update(
+                {'resource_id': None}, synchronize_session=False)
+        InfrastructureResource.query.filter(
+            InfrastructureResource.id.in_(ids)).delete(synchronize_session=False)
 
     def _record_state_override_handler(self, resource_id: str, corrected_state: str,
                                        evidence: str = '') -> Dict[str, Any]:
@@ -1898,6 +2144,7 @@ class DevOpsAgent:
         trust_tool_results: bool = True,
         swarm_max_agents: int = 0,
         max_tools: Optional[int] = None,
+        conversation_id: Optional[str] = None,
     ) -> str:
         """
         Process a user message with isolated conversation context (thread-safe).
@@ -1918,6 +2165,7 @@ class DevOpsAgent:
             Agent's response text
         """
         self.logger.info(f"Processing isolated message for user {user_id}: {user_message[:100]}...")
+        self._filed_approvals = []
 
         # Set user context for cloud operations (thread-local)
         self._set_cloud_user_context(user_id)
@@ -1936,6 +2184,12 @@ class DevOpsAgent:
             self.pending_download = None
             self._sandbox_mode = sandbox_mode
             self._current_user_id = user_id
+            # Approvals filed this turn are tied to it: the approved result is saved
+            # to this chat, the finish notification links to it, and the next turn
+            # sees the result. Before 2026-12-14 the /api/chat (Kimi) path never set
+            # it, so every approval filed there had no conversation. Always set,
+            # so a pooled thread never carries another request's value.
+            self._current_conversation_id = conversation_id
             self._pending_approval = None
             self._tools_override = tools_override
             self._trust_tool_results = trust_tool_results
@@ -1954,7 +2208,7 @@ class DevOpsAgent:
                     # its content collapses the surrounding user turns into consecutive
                     # entries and trades one 400 for another. Substitute the same
                     # placeholder text app.py's save path uses for empty responses.
-                    text = msg.get('content', '').strip() or EMPTY_ASSISTANT_PLACEHOLDER
+                    text = _strip_system_markers(msg.get('content', '')).strip() or EMPTY_ASSISTANT_PLACEHOLDER
                     self.conversation.add_assistant_message([{
                         'type': 'text',
                         'text': text
@@ -1976,6 +2230,14 @@ class DevOpsAgent:
 
             # Capture pending download before restoring state
             result_pending_download = self.pending_download
+
+            # An approval filed by the Claude gate or an AWS permission request
+            # (_pending_approval) also needs its card on this non-streaming path.
+            pending = getattr(self, '_pending_approval', None)
+            if pending and not any(a['approval_id'] == pending.get('approval_id')
+                                   for a in self._filed_approvals):
+                self._filed_approvals.append(pending)
+            self._pending_approval = None
 
             return self._append_guard_notes(response_text)
 
@@ -2046,7 +2308,7 @@ class DevOpsAgent:
                     # its content collapses the surrounding user turns into consecutive
                     # entries and trades one 400 for another. Substitute the same
                     # placeholder text app.py's save path uses for empty responses.
-                    text = msg.get('content', '').strip() or EMPTY_ASSISTANT_PLACEHOLDER
+                    text = _strip_system_markers(msg.get('content', '')).strip() or EMPTY_ASSISTANT_PLACEHOLDER
                     self.conversation.add_assistant_message([{
                         'type': 'text',
                         'text': text
@@ -2072,13 +2334,7 @@ class DevOpsAgent:
             for iteration in range(max_iterations):
                 try:
                     effective_tools = getattr(self, '_tools_override', None) or self.tool_definitions
-                    api_params = {
-                        'model': model_override or self.config.claude_model,
-                        'max_tokens': self.config.claude_max_tokens,
-                        'temperature': self.config.claude_temperature,
-                        'tools': effective_tools if effective_tools else None,
-                        'messages': self.conversation.get_messages_for_api(),
-                    }
+                    api_params = self._claude_request_params(model_override, effective_tools)
                     if self.config.get('prompt_cache.enabled', True):
                         core, tail = self._build_system_prompt_parts(
                             user_preferences_context, trial_context=trial_context
@@ -2095,7 +2351,7 @@ class DevOpsAgent:
                     collected_content = []
                     current_text = ""
 
-                    with self.client.messages.stream(**api_params) as stream:
+                    with claude_request.open_stream(self.client, api_params) as stream:
                         for event in stream:
                             if hasattr(event, 'type'):
                                 if event.type == 'content_block_start':
@@ -2111,9 +2367,24 @@ class DevOpsAgent:
 
                     self._log_claude_usage(response, streaming=True)
 
-                    self.conversation.add_assistant_message(response.content)
+                    if response.stop_reason == 'refusal':
+                        self.logger.warning("Claude declined the request: %s", getattr(response, 'stop_details', None))
+                        yield "\n\n" + claude_request.REFUSAL_MESSAGE
+                        return
+
+                    content = claude_request.echoable_content(response.content)
+                    self.conversation.add_assistant_message(content)
 
                     if response.stop_reason == 'end_turn':
+                        # The reply has already streamed, so a claim can't be replaced
+                        # here; the note says plainly that nothing ran.
+                        if _action_claim_verdict(
+                            self.conversation.get_messages_for_api(),
+                            self._extract_text_from_response(response.content),
+                            self._last_tools_used, getattr(self, '_sandbox_mode', False),
+                        ):
+                            self.logger.warning("Unverified action claim in Claude streaming response — noting")
+                            yield _UNVERIFIED_ACTION_NOTE
                         _gsuffix = self._guard_notes_suffix()
                         if _gsuffix:
                             yield _gsuffix
@@ -2121,7 +2392,7 @@ class DevOpsAgent:
                     elif response.stop_reason == 'tool_use':
                         yield "\n\n_[Executing tool...]_\n\n"
                         self._pending_approval = None
-                        self._handle_tool_uses(response.content)
+                        self._handle_tool_uses(content)
                         if self._pending_approval:
                             approval = self._pending_approval
                             self._pending_approval = None
@@ -2158,9 +2429,12 @@ class DevOpsAgent:
         trial_context: Optional[str] = None,
     ) -> tuple[str, str]:
         """Return (stable_core, volatile_tail) for the cached Claude path."""
+        session_context = '\n\n'.join(
+            part for part in (self._session_resource_context(), self._approval_status_context()) if part
+        )
         tail = build_volatile_tail(
             user_preferences_context, trial_context,
-            session_context=self._session_resource_context(),
+            session_context=session_context,
         )
         return STABLE_SYSTEM_PROMPT, tail
 
@@ -2218,10 +2492,59 @@ class DevOpsAgent:
             self.logger.debug(f"session resource context skipped: {e}")
             return ''
 
+    def _approval_status_context(self) -> str:
+        """The user's approval requests from the last 24 hours, with their real status.
+
+        Without this the model guessed: it told a user requests had been approved
+        and then "flipped back to pending" (2026-10-17). Empty when there are none.
+        """
+        user_id = getattr(self, '_current_user_id', None)
+        if not user_id or getattr(self, '_sandbox_mode', False):
+            return ''
+        try:
+            from datetime import timedelta
+            from models import ApprovalRequest
+
+            rows = (
+                ApprovalRequest.query
+                .filter(
+                    ApprovalRequest.requester_id == user_id,  # user isolation
+                    ApprovalRequest.created_at >= utcnow() - timedelta(hours=24),
+                )
+                .order_by(ApprovalRequest.created_at.desc())
+                .limit(15)
+                .all()
+            )
+            if not rows:
+                return ''
+            lines = [f"- #{r.id} {r.tool_name}: {r.status}" for r in rows]
+            return (
+                "The user's approval requests in the last 24 hours, with their current status "
+                "(the only source for whether one was approved or ran; never claim otherwise; "
+                "the user approves with the Confirm button in chat or on /approvals/mine, "
+                "typing 'approve' does nothing):\n" + "\n".join(lines)
+            )
+        except Exception as e:
+            self.logger.debug(f"approval status context skipped: {e}")
+            return ''
+
     def _build_system_prompt(self, user_preferences_context: Optional[str] = None, trial_context: Optional[str] = None) -> str:
         """Joined system prompt (legacy callers: Kimi paths + cache-disabled path)."""
         core, tail = self._build_system_prompt_parts(user_preferences_context, trial_context)
         return f"{core}\n\n{tail}"
+
+    def _claude_request_params(self, model_override: Optional[str], tools) -> Dict[str, Any]:
+        """One Claude request's arguments, minus the system prompt (see claude_request)."""
+        return claude_request.build_request(
+            model=model_override or self.config.claude_model,
+            max_tokens=self.config.claude_max_tokens,
+            tools=tools,
+            messages=self.conversation.get_messages_for_api(),
+            effort=self.config.get('claude.effort', claude_request.DEFAULT_EFFORT),
+            thinking_max_tokens=self.config.get(
+                'claude.thinking_max_tokens', claude_request.DEFAULT_THINKING_MAX_TOKENS
+            ),
+        )
 
     def _log_claude_usage(self, response, streaming: bool = False) -> None:
         """Log Anthropic token usage (incl. prompt-cache hits) from a response."""
@@ -2279,13 +2602,7 @@ class DevOpsAgent:
 
             try:
                 effective_tools = getattr(self, '_tools_override', None) or self.tool_definitions
-                api_params = {
-                    'model': model_override or self.config.claude_model,
-                    'max_tokens': self.config.claude_max_tokens,
-                    'temperature': self.config.claude_temperature,
-                    'tools': effective_tools if effective_tools else None,
-                    'messages': self.conversation.get_messages_for_api(),
-                }
+                api_params = self._claude_request_params(model_override, effective_tools)
 
                 if self.config.get('prompt_cache.enabled', True):
                     core, tail = self._build_system_prompt_parts(
@@ -2301,24 +2618,42 @@ class DevOpsAgent:
                         api_params['system'] = system_prompt
 
                 # Use streaming to prevent network timeouts on long requests
-                with self.client.messages.stream(**api_params) as stream:
+                with claude_request.open_stream(self.client, api_params) as stream:
                     # The stream context manager handles all the event processing
                     # and assembles the final message for us
                     response = stream.get_final_message()
 
                 self._log_claude_usage(response)
 
-                # Add assistant's response to conversation
-                self.conversation.add_assistant_message(response.content)
+                if response.stop_reason == 'refusal':
+                    self.logger.warning("Claude declined the request: %s", getattr(response, 'stop_details', None))
+                    return claude_request.REFUSAL_MESSAGE
+
+                content = claude_request.echoable_content(response.content)
+                self.conversation.add_assistant_message(content)
 
                 # Check stop reason
                 if response.stop_reason == 'end_turn':
                     # Claude is done, extract text response
-                    return self._extract_text_from_response(response.content)
+                    text = self._extract_text_from_response(response.content)
+                    verdict = _action_claim_verdict(
+                        self.conversation.get_messages_for_api(), text,
+                        self._last_tools_used, getattr(self, '_sandbox_mode', False),
+                    )
+                    if verdict == 'replace':
+                        self.logger.warning(
+                            "Fabricated action claim in Claude response — no substantiating "
+                            "tool ran this turn; replacing"
+                        )
+                        return _FABRICATED_ACTION_REPLACEMENT
+                    if verdict == 'note':
+                        self.logger.warning("Unverified follow-up action claim in Claude response — noting")
+                        text = text + _UNVERIFIED_ACTION_NOTE
+                    return text
 
                 elif response.stop_reason == 'tool_use':
                     # Claude wants to use tools
-                    self._handle_tool_uses(response.content)
+                    self._handle_tool_uses(content)
                     # Continue loop to get final response
 
                 elif response.stop_reason == 'max_tokens':
@@ -2433,7 +2768,7 @@ class DevOpsAgent:
 
     def _call_kimi_api(self, user_preferences_context: Optional[str] = None, model_override: Optional[str] = None, trial_context: Optional[str] = None, swarm_max_agents: int = 0) -> str:
         """
-        Call Kimi K3 API with tool support (OpenAI-compatible format).
+        Call the Kimi API with tool support (OpenAI-compatible format).
 
         Args:
             user_preferences_context: Optional context string with user preferences
@@ -2506,16 +2841,18 @@ class DevOpsAgent:
                     params['extra_body'] = {"swarm": {"max_agents": effective_swarm}}
 
                 # Single retry on transient quota/timeout failures
+                from services.model_router import kimi_create_with_fallback
                 try:
-                    response = client.chat.completions.create(**params)
+                    response = kimi_create_with_fallback(client, params)
                 except Exception as _retry_exc:
                     _retry_str = str(_retry_exc)
                     if any(k in _retry_str for k in ('429', 'rate_limit', 'timeout', 'RateLimitError', 'APITimeoutError')):
                         self.logger.warning(f"Kimi transient error (retrying once): {_retry_str}")
                         time.sleep(2)
-                        response = client.chat.completions.create(**params)
+                        response = kimi_create_with_fallback(client, params)
                     else:
                         raise
+                model = params['model']
                 self._log_kimi_usage(getattr(response, 'usage', None))
                 choice = response.choices[0]
                 msg = choice.message
@@ -2523,7 +2860,7 @@ class DevOpsAgent:
                 if msg.tool_calls:
                     tools_called_this_turn = True
                     # Append assistant message with tool calls
-                    # Include reasoning_content for Kimi K3 (reasoning model requirement)
+                    # Include reasoning_content (Kimi reasoning models require it back on tool-call turns)
                     assistant_dict = msg.model_dump()
                     if hasattr(msg, 'reasoning_content') and msg.reasoning_content:
                         assistant_dict['reasoning_content'] = msg.reasoning_content
@@ -2569,6 +2906,13 @@ class DevOpsAgent:
                                         )
                                         from services.approval_service import waiting_message
                                         result = {'success': False, 'error': waiting_message(_req)}
+                                        if not any(a['approval_id'] == _req.id for a in self._filed_approvals):
+                                            self._filed_approvals.append({
+                                                'approval_id': _req.id,
+                                                'tool_name': tool_name,
+                                                'risk_level': validation.risk_level,
+                                                'risk_reason': _reason,
+                                            })
                                 except Exception as _e:
                                     self.logger.warning(f"Kimi (non-streaming) approval intercept failed: {_e}")
                             if _is_approver:
@@ -2629,9 +2973,10 @@ class DevOpsAgent:
                 # Claiming a mutation that no tool performed is checked first and
                 # independently: unlike the severity check below, it must NOT be
                 # disarmed by unrelated tool calls or by real IDs already in history.
+                _substantiated = _substantiating_tools(messages, self._last_tools_used[executed_from:])
                 if _fabricated_action_claim(
                     _latest_user_text(messages), text,
-                    self._last_tools_used[executed_from:],
+                    _substantiated,
                     getattr(self, '_sandbox_mode', False),
                 ):
                     self.logger.warning(
@@ -2639,6 +2984,12 @@ class DevOpsAgent:
                         "tool ran this turn; replacing"
                     )
                     return _FABRICATED_ACTION_REPLACEMENT
+                if _unverified_followup_claim(
+                    messages, text, _substantiated,
+                    getattr(self, '_sandbox_mode', False),
+                ):
+                    self.logger.warning("Unverified follow-up action claim in Kimi response — noting")
+                    text = text + _UNVERIFIED_ACTION_NOTE
                 # Skip weak patterns when real resource IDs already exist in prior
                 # assistant messages — the agent is referencing legitimately-fetched data.
                 tools_in_context = tools_called_this_turn or _history_has_real_resource_data(messages)
@@ -2667,7 +3018,7 @@ class DevOpsAgent:
 
     def _call_kimi_api_streaming(self, user_preferences_context: Optional[str] = None, model_override: Optional[str] = None, trial_context: Optional[str] = None, swarm_max_agents: int = 0):
         """
-        Call Kimi K3 API with streaming and tool support.
+        Call the Kimi API with streaming and tool support.
 
         Yields:
             str: Text chunks as they arrive from the Kimi API
@@ -2735,16 +3086,18 @@ class DevOpsAgent:
                 collected_tool_calls = {}  # index -> {id, name, arguments}
                 collected_usage = None
 
+                from services.model_router import kimi_create_with_fallback
                 try:
-                    stream = client.chat.completions.create(**params)
+                    stream = kimi_create_with_fallback(client, params)
                 except Exception as _so_exc:
                     # Defensive: if the provider rejects stream_options, drop it and retry
                     # so usage logging can never break the chat stream.
                     if 'stream_options' in str(_so_exc).lower():
                         params.pop('stream_options', None)
-                        stream = client.chat.completions.create(**params)
+                        stream = kimi_create_with_fallback(client, params)
                     else:
                         raise
+                model = params['model']
                 for chunk in stream:
                     # The final usage chunk (from include_usage) has empty choices.
                     if getattr(chunk, 'usage', None) is not None:
@@ -2753,7 +3106,7 @@ class DevOpsAgent:
                         continue
                     delta = chunk.choices[0].delta
 
-                    # Reasoning content (Kimi K3 thinking — collect but don't yield)
+                    # Reasoning content (Kimi thinking — collect but don't yield)
                     if getattr(delta, 'reasoning_content', None):
                         collected_reasoning += delta.reasoning_content
 
@@ -2924,9 +3277,11 @@ class DevOpsAgent:
                 if collected_content:
                     # See the non-streaming path: an unsubstantiated mutation claim
                     # is checked first and is not disarmed by unrelated tool calls.
+                    _substantiated = _substantiating_tools(
+                        messages, self._last_tools_used[executed_from:])
                     if _fabricated_action_claim(
                         _latest_user_text(messages), collected_content,
-                        self._last_tools_used[executed_from:],
+                        _substantiated,
                         getattr(self, '_sandbox_mode', False),
                     ):
                         self.logger.warning(
@@ -2935,10 +3290,20 @@ class DevOpsAgent:
                         )
                         yield _FABRICATED_ACTION_REPLACEMENT
                         return
+                    if _unverified_followup_claim(
+                        messages, collected_content, _substantiated,
+                        getattr(self, '_sandbox_mode', False),
+                    ):
+                        self.logger.warning(
+                            "Unverified follow-up action claim in Kimi streaming response — noting"
+                        )
+                        collected_content = collected_content + _UNVERIFIED_ACTION_NOTE
                     # Skip weak patterns when real resource IDs already exist in prior
                     # assistant messages — the agent is referencing legitimately-fetched data.
                     tools_in_context = tools_called_this_turn or _history_has_real_resource_data(messages)
-                    severity = _check_hallucination(collected_content, tools_in_context, getattr(self, '_sandbox_mode', False))
+                    # _hallucination_severity, not the bool _check_hallucination: compared
+                    # against 'strong'/'weak' below, a bool never matched either.
+                    severity = _hallucination_severity(collected_content, tools_in_context, getattr(self, '_sandbox_mode', False))
                     if severity == 'strong':
                         self.logger.warning("Detected strong hallucination in Kimi streaming response — replacing")
                         yield _HALLUCINATION_REPLACEMENT

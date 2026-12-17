@@ -2,6 +2,7 @@
 Authentication and MFA routes.
 Extracted from app.py to reduce its size. All routes keep the same URL paths.
 """
+from src.utils.client_ip import client_ip
 import hashlib
 import re
 import secrets
@@ -103,15 +104,24 @@ def _dispatch_password_reset_email(user_id: int) -> None:
 
 def _is_safe_redirect(target: str) -> bool:
     """Reject absolute URLs and protocol-relative URLs to prevent open redirects."""
-    if not target:
+    if not target or '\\' in target or any(ord(c) < 32 for c in target):
+        return False
+    # Browsers strip tabs/newlines and treat backslashes as slashes, so "http:/evil.com"
+    # and "/\\evil.com" reach another host even though urlparse sees no netloc.
+    target = target.strip()
+    if any(c in target for c in '\\\t\r\n'):
         return False
     ref_url = urlparse(request.host_url)
     test_url = urlparse(target)
+    if test_url.scheme and not test_url.netloc:
+        return False
     if test_url.scheme and test_url.scheme not in ('http', 'https'):
         return False
     if test_url.netloc and test_url.netloc != ref_url.netloc:
         return False
-    if target.startswith('//'):
+    if target.startswith('//') or '\\' in target:
+        return False
+    if test_url.scheme and not test_url.netloc:
         return False
     return True
 
@@ -198,7 +208,7 @@ def login():
 
         email_or_username = request.form.get('email', '').strip()
         password = request.form.get('password', '')
-        ip_address = request.remote_addr
+        ip_address = client_ip()
 
         security_logger.info(f"Login attempt from IP: {ip_address} for user: {email_or_username}")
 
@@ -254,10 +264,9 @@ def login():
 
             security_logger.warning(f"Failed login attempt for {user.email} from {ip_address}. Attempts remaining: {attempts_remaining}")
 
-            if attempts_remaining == 0:
-                return render_template(_LOGIN_TEMPLATE, error='Account locked due to multiple failed login attempts. Try again in 15 minutes.')
-            else:
-                return render_template(_LOGIN_TEMPLATE, error=f'Invalid email/username or password. {attempts_remaining} attempts remaining before account lockout.')
+            # Same message as an unknown account: an attempts-remaining count (shown only
+            # when the account exists) told anyone which emails are registered.
+            return render_template(_LOGIN_TEMPLATE, error='Invalid email/username or password')
 
     return render_template(_LOGIN_TEMPLATE)
 
@@ -281,7 +290,7 @@ def signup():
         username = request.form.get('username', '').strip()
         password = request.form.get('password', '')
         full_name = request.form.get('full_name', '').strip()
-        ip_address = request.remote_addr
+        ip_address = client_ip()
 
         security_logger.info(f"Signup attempt from IP: {ip_address} for email: {email}")
 
@@ -403,6 +412,46 @@ def logout():
     return redirect(url_for('.login'))
 
 
+@auth_bp.route('/api/account/delete', methods=['POST'])
+@login_required
+@limiter.limit("5 per hour")
+def api_delete_account():
+    """Permanently delete the signed-in account (Settings > Profile; required by the App Store).
+
+    Body: {"confirm": "DELETE", "password": "..."}. Accounts created through single sign-on
+    have no password the user knows, so they confirm by typing their email instead.
+    """
+    from services.account_deletion import AccountDeletionBlocked, blocking_reason, delete_account
+
+    data = request.get_json(silent=True) or {}
+    if (data.get('confirm') or '').strip() != 'DELETE':
+        return jsonify({'error': 'Type DELETE to confirm.'}), 400
+
+    user = current_user._get_current_object()
+    if user.sso_provider:
+        if (data.get('email') or '').strip().lower() != (user.email or '').lower():
+            return jsonify({'error': 'Type your email address to confirm.'}), 403
+    elif not _run_timing_safe_password_check(user, data.get('password') or ''):
+        return jsonify({'error': 'Incorrect password.'}), 403
+
+    reason = blocking_reason(user)
+    if reason:
+        return jsonify({'error': reason}), 409
+
+    user_id = user.id
+    try:
+        delete_account(user_id)
+    except AccountDeletionBlocked as exc:
+        return jsonify({'error': str(exc)}), 409
+    except Exception:
+        return jsonify({'error': 'Your account could not be deleted. Please try again or '
+                                 'contact support@devopsagent.io.'}), 500
+    security_logger.warning(f"Account deleted by owner: user {user_id}")
+    logout_user()
+    session.clear()
+    return jsonify({'success': True, 'redirect': url_for('.login')})
+
+
 @auth_bp.route('/forgot-password', methods=['GET', 'POST'])
 @limiter.limit("5 per hour")
 def forgot_password():
@@ -416,7 +465,7 @@ def forgot_password():
             return render_template('forgot_password.html', error=csrf_error), 400
 
         email = request.form.get('email', '').strip().lower()
-        ip_address = request.remote_addr
+        ip_address = client_ip()
 
         if not email:
             return render_template('forgot_password.html', error='Please enter your email address.')
@@ -680,7 +729,7 @@ def verify_2fa():
     if lockout:
         return _render_verify(user, mfa_method, lockout)
 
-    ip_address = request.remote_addr
+    ip_address = client_ip()
     if _check_mfa_code(user, mfa_method, code):
         return _complete_mfa_login(user, mfa_method, ip_address)
     return _record_failed_mfa(user, mfa_method, ip_address)
@@ -726,7 +775,11 @@ def reset_mfa():
     if not user or user.mfa_reset_token != hashed_token:
         return render_template(_LOGIN_TEMPLATE, error='Invalid or expired reset link.')
 
-    if utcnow() > user.mfa_reset_expires:
+    from services import sso_service
+    if sso_service.sso_login_required(user) or user.is_locked():
+        return render_template(_LOGIN_TEMPLATE, error='Invalid or expired reset link.')
+
+    if not user.mfa_reset_expires or utcnow() > user.mfa_reset_expires:
         user.mfa_reset_token = None
         user.mfa_reset_expires = None
         db.session.commit()
@@ -741,9 +794,11 @@ def reset_mfa():
     user.mfa_reset_expires = None
     db.session.commit()
 
-    login_user(user)
-    security_logger.info(f"MFA reset and login for {user.email} via email token")
-    return redirect(url_for('chat'))
+    # No login here: the emailed link only removes the second factor. The
+    # password is still required, so a mailbox alone never yields a session.
+    security_logger.info(f"MFA reset for {user.email} via email token")
+    return render_template(_LOGIN_TEMPLATE,
+        success='Two-factor authentication has been turned off. Sign in with your password.')
 
 
 @auth_bp.route('/setup-2fa')
@@ -798,7 +853,9 @@ def api_2fa_verify_setup():
         current_user.mfa_method = 'totp'
         current_user.two_factor_verified_at = utcnow()
         current_user.two_factor_attempts = 0
-        current_user.email_verified = True  # TOTP setup proves account ownership
+        # Not email_verified: an authenticator app proves nothing about the mailbox.
+        # enforce_email_verification() already lets 2FA users into the app; invitations,
+        # SSO linking and marketing email still need a proven address.
 
         backup_codes = two_factor_service.generate_backup_codes()
         current_user.backup_codes = [

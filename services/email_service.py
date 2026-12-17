@@ -301,17 +301,18 @@ class EmailService:
         html = self._wrap_html(f"""
             <h2 style="color: #333; margin-bottom: 12px;">Welcome to DevOps Agent</h2>
             <p>Hi {user.username},</p>
-            <p>Your account is set up and ready to go. You're on the <strong>Free plan</strong> with 20 credits to get started.</p>
+            <p>Your account is ready. You're on the <strong>Free plan</strong>, with 20 credits that refill every month.</p>
             <p style="margin-top: 16px; margin-bottom: 8px;"><strong>What you can do:</strong></p>
             <ul style="color: #555; padding-left: 20px; line-height: 1.8;">
-                <li>Manage AWS, Azure, and GCP resources via chat</li>
-                <li>Deploy and monitor Kubernetes clusters</li>
-                <li>Automate CI/CD pipelines</li>
-                <li>Get AI-powered infrastructure recommendations</li>
+                <li>Ask about and manage your AWS, Azure and GCP resources in chat</li>
+                <li>Troubleshoot Kubernetes on EKS clusters in your AWS account</li>
+                <li>Run step-by-step workflows, such as launching a server or auditing IAM</li>
+                <li>Practise first in Sandbox mode, on simulated resources, with nothing real changed</li>
             </ul>
+            <p style="color: #555;">Anything risky, such as deleting or stopping a resource, waits for you to confirm.</p>
             <div style="text-align: center; margin: 28px 0;">
-                <a href="{self.base_url}" style="display: inline-block; padding: 12px 32px; background: linear-gradient(135deg, #ff6b35, #f7931e); color: white; text-decoration: none; border-radius: 8px; font-weight: 600;">
-                    Start Managing Infrastructure
+                <a href="{self.base_url}/chat" style="display: inline-block; padding: 12px 32px; background: linear-gradient(135deg, #ff6b35, #f7931e); color: white; text-decoration: none; border-radius: 8px; font-weight: 600;">
+                    Open DevOps Agent
                 </a>
             </div>
             <p style="font-size: 13px; color: #666;">
@@ -320,6 +321,25 @@ class EmailService:
             </p>
         """)
         return self.send_email(user.email, "Welcome to DevOps Agent", html)
+
+    def send_org_invitation_email(self, to_email, org_name, inviter_name, role, link, days_valid):
+        """Invite someone to an organization. Names are user-supplied, so they are escaped."""
+        from html import escape
+        org = escape(org_name or 'an organization')
+        inviter = escape(inviter_name or 'A teammate')
+        html = self._wrap_html(f"""
+            <h2 style="color: #333; margin-bottom: 12px;">You're invited to {org}</h2>
+            <p>{inviter} invited you to join <strong>{org}</strong> on DevOps Agent as <strong>{escape(role)}</strong>.</p>
+            <p>Sign in (or create an account) with <strong>{escape(to_email)}</strong>, then open this link to accept.</p>
+            <p style="font-size: 13px; color: #666;">This link works once and expires in {int(days_valid)} days.</p>
+            <div style="text-align: center; margin: 24px 0;">
+                <a href="{escape(link, quote=True)}" style="display: inline-block; padding: 12px 32px; background: linear-gradient(135deg, #ff6b35, #f7931e); color: white; text-decoration: none; border-radius: 8px; font-weight: 600;">
+                    View invitation
+                </a>
+            </div>
+            <p style="font-size: 13px; color: #666;">If you weren't expecting this, you can ignore this email.</p>
+        """)
+        return self.send_email(to_email, f"Invitation to join {org_name or 'an organization'} on DevOps Agent", html)
 
     def send_credit_low_warning(self, user, remaining_credits):
         """Warn user when credits are running low."""
@@ -333,7 +353,7 @@ class EmailService:
                     Get More Credits
                 </a>
             </div>
-            <p style="font-size: 13px; color: #666;">Credit packs start at $10 for 100 credits. Subscriptions include monthly credits automatically.</p>
+            <p style="font-size: 13px; color: #666;">Credits refill every month. Credit packs and plans are on the Billing page.</p>
         """)
         return self.send_email(user.email, "Low Credits Warning - DevOps Agent", html)
 

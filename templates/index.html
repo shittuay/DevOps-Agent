@@ -100,7 +100,7 @@
 
         .theme-toggle-btn.active {
             background: var(--gradient-primary);
-            color: white;
+            color: var(--on-accent, #0a0e1a);
             box-shadow: 0 4px 16px rgba(255, 107, 53, 0.4);
         }
 
@@ -187,7 +187,7 @@
 
         .collapse-toggle:hover {
             background: var(--accent-primary);
-            color: white;
+            color: var(--on-accent, #0a0e1a);
             transform: scale(1.1);
             box-shadow: 0 6px 20px rgba(255, 107, 53, 0.4);
         }
@@ -241,7 +241,7 @@
             font-family: 'IBM Plex Mono', monospace;
             font-weight: 700;
             font-size: 13px;
-            color: white;
+            color: var(--on-accent, #0a0e1a);
             flex-shrink: 0;
             box-shadow: 0 4px 12px rgba(255, 107, 53, 0.35);
         }
@@ -273,7 +273,7 @@
             width: 100%;
             padding: 9px 14px;
             background: var(--accent-primary);
-            color: white;
+            color: var(--on-accent, #0a0e1a);
             border: none;
             border-radius: 8px;
             font-family: 'Outfit', sans-serif;
@@ -324,6 +324,10 @@
             opacity: 0;
             width: 0;
             height: 0;
+        }
+        .toggle-switch input:focus-visible + .toggle-slider {
+            outline: 2px solid var(--accent-primary);
+            outline-offset: 2px;
         }
         .toggle-slider {
             position: absolute;
@@ -721,7 +725,7 @@
             cursor: pointer;
             transition: all 0.2s ease;
             font-size: 16px;
-            color: white;
+            color: var(--on-accent, #0a0e1a);
             text-decoration: none;
         }
 
@@ -809,7 +813,7 @@
 
         .message.agent .message-avatar {
             background: var(--gradient-primary);
-            color: white;
+            color: var(--on-accent, #0a0e1a);
             box-shadow: 0 2px 6px rgba(255,107,53,0.3);
         }
 
@@ -1080,7 +1084,7 @@
 
         .model-toggle-btn.active {
             background: var(--accent-primary);
-            color: #fff;
+            color: var(--on-accent, #0a0e1a);
             box-shadow: 0 2px 8px rgba(255, 107, 53, 0.3);
         }
 
@@ -1125,7 +1129,7 @@
 
         #sendButton {
             background: var(--accent-primary);
-            color: white;
+            color: var(--on-accent, #0a0e1a);
             border: none;
             border-radius: 8px;
             padding: 8px 18px;
@@ -1542,12 +1546,15 @@
             transform: translateY(-8px);
             opacity: 0;
             pointer-events: none;
-            transition: transform .18s ease, opacity .18s ease;
+            visibility: hidden;
+            transition: transform .18s ease, opacity .18s ease, visibility 0s linear .18s;
         }
         .notif-panel.open {
             transform: translateY(0);
             opacity: 1;
             pointer-events: all;
+            visibility: visible;
+            transition: transform .18s ease, opacity .18s ease, visibility 0s;
         }
         .notif-panel-header {
             display: flex;
@@ -1681,11 +1688,14 @@
             justify-content: center;
             opacity: 0;
             pointer-events: none;
-            transition: opacity .2s;
+            visibility: hidden;
+            transition: opacity .2s, visibility 0s linear .2s;
         }
         .safety-modal-overlay.open {
             opacity: 1;
             pointer-events: all;
+            visibility: visible;
+            transition: opacity .2s, visibility 0s;
         }
         .safety-modal {
             background: var(--bg-secondary);
@@ -1933,7 +1943,7 @@
             width: 100%;
             padding: 16px 24px;
             background: var(--gradient-primary);
-            color: white;
+            color: var(--on-accent, #0a0e1a);
             border: none;
             border-radius: 12px;
             font-family: 'Outfit', sans-serif;
@@ -2165,12 +2175,12 @@
     </style>
     <link rel="stylesheet" href="{{ url_for('static', filename='css/toast.css') }}">
 </head>
-<body>
+<body data-signed-in="{{ '1' if current_user.is_authenticated else '0' }}" data-ai-consent="{{ '1' if current_user.is_authenticated and current_user.ai_consent_at else '0' }}">
     <!-- Sidebar Overlay for Mobile -->
     <div class="sidebar-overlay" id="sidebarOverlay" onclick="toggleSidebar()"></div>
 
     <!-- Sidebar -->
-    <div class="sidebar" id="sidebar">
+    <div class="sidebar" id="sidebar" role="region" aria-label="Sessions and settings">
         <button class="collapse-toggle" id="collapseToggle" onclick="toggleSidebarCollapse()" title="Collapse sidebar">
             ◀
         </button>
@@ -2216,13 +2226,14 @@
     </div>
 
     <!-- Main Content -->
-    <div class="main-content">
+    <div class="main-content" role="main" id="main">
+        <h1 class="sr-only">DevOps Agent chat</h1>
         <!-- Header -->
         <div class="header">
             <div class="header-content">
                 <!-- Left: mobile toggle only -->
                 <div class="header-left">
-                    <button class="mobile-menu-button" onclick="toggleSidebar()"><i class="fa-solid fa-bars"></i></button>
+                    <button type="button" class="mobile-menu-button" onclick="toggleSidebar()" aria-label="Open sessions menu"><i class="fa-solid fa-bars" aria-hidden="true"></i></button>
                 </div>
 
                 <!-- Center: primary nav | separator | secondary nav -->
@@ -2241,7 +2252,7 @@
                     <div id="learningBadge" class="learning-badge" style="display:none;">
                         <span id="learningBadgeText">Learning</span><span id="sandboxBadgeTag"></span>
                     </div>
-                    <div id="credits-badge" onclick="window.location.href='/billing'" title="Click to view billing">
+                    <div id="credits-badge" {% if ios_app %}title="Credits left this month"{% else %}onclick="window.location.href='/billing'" title="Click to view billing"{% endif %}>
                         <i class="fa-solid fa-coins"></i> <span id="credits-count">{{ initial_credits if initial_credits is defined else '--' }}</span> credits
                     </div>
                     <!-- Notification bell -->
@@ -2282,9 +2293,11 @@
                             <div class="dropdown-item" onclick="window.location.href='/settings'">
                                 <i class="fa-solid fa-gear"></i> Settings
                             </div>
+                            {% if not ios_app %}
                             <div class="dropdown-item" onclick="window.location.href='/billing'">
                                 <i class="fa-solid fa-credit-card"></i> Billing &amp; Credits
                             </div>
+                            {% endif %}
                             <div class="dropdown-item" onclick="openContactModal(); toggleMenu();">
                                 <i class="fa-solid fa-envelope"></i> Contact us
                             </div>
@@ -2302,7 +2315,7 @@
                             <div class="dropdown-item" onclick="showAbout(); toggleMenu();">
                                 <i class="fa-solid fa-circle-info"></i> About
                             </div>
-                            <div class="dropdown-item" onclick="window.location.href='/logout'">
+                            <div class="dropdown-item" data-logout onclick="window.location.href='/logout'">
                                 <i class="fa-solid fa-right-from-bracket"></i> Logout
                             </div>
                         </div>
@@ -2315,7 +2328,8 @@
         <div class="chat-outer-container">
             <div class="chat-box">
                 <div class="chat-wrapper" id="chatWrapper">
-                    <div class="chat-container" id="chatContainer">
+                    <div class="sr-only" id="replyAnnouncer" role="status" aria-live="polite"></div>
+                    <div class="chat-container" id="chatContainer" role="region" aria-label="Conversation">
                         <div class="welcome">
                             <div class="welcome-icon"><div class="logo-icon" style="width:60px;height:60px;border-radius:14px;font-size:18px;margin:0 auto;box-shadow:0 8px 24px rgba(255,107,53,0.3);">&gt;_</div></div>
                             <h2>Your DevOps Command Center</h2>
@@ -2349,7 +2363,7 @@
                         <div class="model-selector" id="modelSelector">
                             <span class="model-selector-label">Model:</span>
                             <div class="model-toggle-group">
-                                <button class="model-toggle-btn" data-provider="kimi" onclick="switchModel('kimi')" title="Kimi K3 - Fast & affordable">
+                                <button class="model-toggle-btn" data-provider="kimi" onclick="switchModel('kimi')" title="Kimi K3.1 Pro - Fast & affordable">
                                     Kimi
                                 </button>
                                 <button class="model-toggle-btn" data-provider="anthropic" onclick="switchModel('anthropic')" title="Claude - Premium AI">
@@ -2398,6 +2412,7 @@
     </div>
 
     <script>
+        const IOS_APP = {{ 'true' if ios_app else 'false' }};  // iPhone app: no prices or billing links
         let isProcessing = false;
         let currentModelProvider = null;
 
@@ -2412,7 +2427,7 @@
                 }
             } catch (e) {
                 // Default to kimi if fetch fails
-                updateModelToggleUI('kimi', 'Kimi K3');
+                updateModelToggleUI('kimi', 'Kimi K3.1 Pro');
             }
         }
 
@@ -2765,7 +2780,7 @@
                                 errMsg = `Server error (${kimiResp.status})`;
                             }
                         }
-                        textDiv.innerHTML = formatMessage(`Error: ${errMsg}`);
+                        textDiv.innerHTML = formatMessage(kimiResp.status === 429 ? errMsg : `Error: ${errMsg}`);
                         markWorkflowExecution('failed');
                     } else {
                         // Read as text, not .json(). The keep-alive design commits
@@ -2822,6 +2837,7 @@
                         const cleanText = fullText.replace(/\n?🐝 \*Swarm active — \d+ agents[^*]*\*\n*/g, '');
                         const elapsedSec = Math.round((Date.now() - fetchStart) / 1000);
                         textDiv.innerHTML = formatMessage(cleanText);
+                        (data.approvals || []).forEach(a => renderApprovalCard(textDiv, a));
                         if (swarmMatch) {
                             const badge = document.createElement('div');
                             badge.className = 'swarm-meta';
@@ -2843,11 +2859,11 @@
                         if (data.trial_ended) {
                             const ctaDiv = document.createElement('div');
                             ctaDiv.className = 'trial-ended-banner';
-                            ctaDiv.innerHTML = '<a href="/billing" class="upgrade-cta">Keep going now: Starter &mdash; $29/month</a>';
+                            if (!IOS_APP) ctaDiv.innerHTML = '<a href="/billing" class="upgrade-cta">Keep going now: Starter &mdash; $29/month</a>';
                             textDiv.parentElement.appendChild(ctaDiv);
                             const _inp = document.getElementById('messageInput');
                             const _btn = document.getElementById('sendButton');
-                            if (_inp) { _inp.disabled = true; _inp.placeholder = 'Free credits used for this month — they refill next month, or upgrade'; }
+                            if (_inp) { _inp.disabled = true; _inp.placeholder = IOS_APP ? 'Free credits used for this month — they refill next month' : 'Free credits used for this month — they refill next month, or upgrade'; }
                             if (_btn) _btn.disabled = true;
                         }
                         markWorkflowExecution('completed');
@@ -2876,8 +2892,9 @@
                 });
 
                 if (!response.ok) {
-                    const err = await response.json();
-                    textDiv.innerHTML = formatMessage(`Error: ${err.error || 'Unknown error'}`);
+                    const err = await response.json().catch(() => ({}));
+                    const errText = err.error || 'Unknown error';
+                    textDiv.innerHTML = formatMessage(response.status === 429 ? errText : `Error: ${errText}`);
                     isProcessing = false;
                     updateSendButton(false);
                     input.focus();
@@ -2933,104 +2950,8 @@
                                 return;
                             } else if (evt.type === 'approval_required') {
                                 // ===== APPROVAL REQUIRED =====
-                                const approvalId = evt.approval_id;
-                                const toolLabel = evt.tool_name.replace(/_/g, ' ');
-                                // An AWS permission request: show the exact policy and how it gets added.
-                                const perm = evt.permission || null;
-                                const permHtml = perm ? `
-                                        <div style="font-size:12px;color:var(--text-secondary);margin-bottom:4px;">Policy to add:</div>
-                                        <pre style="font-family:'IBM Plex Mono',monospace;font-size:12px;white-space:pre-wrap;overflow-x:auto;background:rgba(0,0,0,0.2);padding:10px;border-radius:8px;margin:0 0 10px;">${escapeHtml(JSON.stringify(perm.policy, null, 2))}</pre>
-                                        ${perm.sensitive ? `<div style="font-size:13px;color:#ef4444;margin-bottom:10px;">&#9888; Sensitive permission (identity, keys or secret values). DevOps Agent never adds these itself; add it only if you mean the agent to have it.</div>` : ''}
-                                        ${perm.mode === 'self'
-                                            ? `<div style="font-size:13px;color:var(--text-secondary);margin-bottom:14px;">On yes, DevOps Agent adds this to its own role (within the permissions boundary you set) and retries.</div>`
-                                            : `<div style="font-size:13px;color:var(--text-secondary);margin-bottom:6px;">To approve: add it in AWS, then confirm here and DevOps Agent retries.<br>Console: ${escapeHtml((perm.manual||{}).console||'')}</div>
-                                               ${(perm.manual||{}).cli ? `<pre style="font-family:'IBM Plex Mono',monospace;font-size:12px;white-space:pre-wrap;word-break:break-all;background:rgba(0,0,0,0.2);padding:10px;border-radius:8px;margin:0 0 14px;">${escapeHtml(perm.manual.cli)}</pre>` : ''}`}` : '';
-                                textDiv.innerHTML = `
-                                    <div id="approval-card-${approvalId}" style="border:1px solid rgba(245,158,11,0.4);border-radius:12px;padding:20px;background:rgba(245,158,11,0.08);">
-                                        <div style="font-weight:700;font-size:15px;margin-bottom:8px;color:#f59e0b;">${perm ? '&#128273; AWS permission needed' : '&#9203; Approval Required'}</div>
-                                        <div style="font-family:'IBM Plex Mono',monospace;font-size:13px;color:var(--accent-primary);margin-bottom:6px;">${escapeHtml(perm ? perm.action : evt.tool_name)}</div>
-                                        <div style="font-size:13px;color:var(--text-secondary);margin-bottom:14px;">${escapeHtml(evt.risk_reason)}</div>${permHtml}
-                                        <div id="approval-wait-${approvalId}" style="font-size:13px;color:var(--text-secondary);display:flex;align-items:center;gap:8px;">
-                                            Waiting for an approver
-                                            <span class="approval-dots">&#8226;&#8226;&#8226;</span>
-                                        </div>
-                                    </div>`;
-                                // Solo accounts confirm their own risky actions.
-                                fetch(`/api/approvals/${approvalId}/status`).then(r => r.ok ? r.json() : null).then(s => {
-                                    if (!s || !s.can_confirm) return;
-                                    const wait = document.getElementById(`approval-wait-${approvalId}`);
-                                    if (!wait) return;
-                                    wait.innerHTML = `
-                                        <span>${perm ? 'Add this permission and retry?' : 'This action needs your confirmation before it runs.'}</span>
-                                        <button type="button" data-act="confirm" style="padding:6px 14px;border-radius:8px;border:1px solid rgba(16,185,129,0.35);background:rgba(16,185,129,0.15);color:#10b981;font-weight:600;cursor:pointer;">${perm ? (perm.mode === 'self' ? 'Yes, add it &amp; retry' : 'I added it, retry') : 'Confirm &amp; run'}</button>
-                                        <button type="button" data-act="cancel" style="padding:6px 14px;border-radius:8px;border:1px solid rgba(239,68,68,0.35);background:rgba(239,68,68,0.12);color:#ef4444;font-weight:600;cursor:pointer;">${perm ? 'No' : 'Cancel'}</button>`;
-                                    wait.style.flexWrap = 'wrap';
-                                    wait.querySelectorAll('button').forEach(btn => btn.addEventListener('click', async () => {
-                                        wait.querySelectorAll('button').forEach(b => b.disabled = true);
-                                        try {
-                                            const res = await fetch(`/api/approvals/${approvalId}/${btn.dataset.act}`, {
-                                                method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'
-                                            });
-                                            const d = await res.json();
-                                            if (!d.success) {
-                                                wait.querySelector('span').textContent = d.error || 'Something went wrong.';
-                                                wait.querySelectorAll('button').forEach(b => b.disabled = false);
-                                            } else {
-                                                wait.innerHTML = btn.dataset.act === 'confirm' ? 'Running…' : 'Cancelling…';
-                                            }
-                                        } catch (_) {
-                                            wait.querySelectorAll('button').forEach(b => b.disabled = false);
-                                        }
-                                    }));
-                                }).catch(() => {});
-                                // Animate the dots
-                                let _dotState = 0;
-                                const _dotAnim = setInterval(() => {
-                                    const dots = textDiv.querySelector('.approval-dots');
-                                    if (!dots) { clearInterval(_dotAnim); return; }
-                                    _dotState = (_dotState + 1) % 4;
-                                    dots.textContent = '\u25cf'.repeat(_dotState) || '\u00b7\u00b7\u00b7';
-                                }, 600);
-                                // Poll for status change
-                                const _pollInterval = setInterval(async () => {
-                                    try {
-                                        const r = await fetch(`/api/approvals/${approvalId}/status`);
-                                        if (!r.ok) return;
-                                        const s = await r.json();
-                                        if (s.status === 'pending') return;
-                                        clearInterval(_pollInterval);
-                                        clearInterval(_dotAnim);
-                                        const card = document.getElementById(`approval-card-${approvalId}`);
-                                        if (!card) return;
-                                        if (s.status === 'executed') {
-                                            const res = s.execution_result || {};
-                                            const ok = res.success !== false;
-                                            card.style.borderColor = ok ? 'rgba(16,185,129,0.4)' : 'rgba(239,68,68,0.4)';
-                                            card.style.background = ok ? 'rgba(16,185,129,0.08)' : 'rgba(239,68,68,0.08)';
-                                            card.innerHTML = `
-                                                <div style="font-weight:700;font-size:15px;margin-bottom:8px;color:${ok?'#10b981':'#ef4444'};">${ok?(s.approver_id === s.requester_id ? '&#10003; Confirmed &amp; Executed' : '&#10003; Approved &amp; Executed'):'&#10007; Executed with error'}</div>
-                                                <div style="font-family:'IBM Plex Mono',monospace;font-size:12px;color:var(--text-secondary);white-space:pre-wrap;overflow-x:auto;">${JSON.stringify(res, null, 2).replace(/</g,'&lt;').replace(/>/g,'&gt;')}</div>`;
-                                        } else if (s.status === 'rejected' && s.approver_id === s.requester_id) {
-                                            card.style.borderColor = 'rgba(156,163,175,0.4)';
-                                            card.style.background = 'rgba(156,163,175,0.08)';
-                                            card.innerHTML = `
-                                                <div style="font-weight:700;font-size:15px;margin-bottom:8px;color:#9ca3af;">Cancelled</div>
-                                                <div style="font-size:13px;color:var(--text-secondary);">You cancelled this request. Nothing was changed.</div>`;
-                                        } else if (s.status === 'rejected') {
-                                            card.style.borderColor = 'rgba(239,68,68,0.4)';
-                                            card.style.background = 'rgba(239,68,68,0.08)';
-                                            card.innerHTML = `
-                                                <div style="font-weight:700;font-size:15px;margin-bottom:8px;color:#ef4444;">&#10007; Request Rejected</div>
-                                                <div style="font-size:13px;color:var(--text-secondary);">Rejected by ${escapeHtml(s.approver_name||'approver')}.${s.approver_note?' Note: '+escapeHtml(s.approver_note):''}</div>`;
-                                        } else if (s.status === 'expired') {
-                                            card.style.borderColor = 'rgba(156,163,175,0.4)';
-                                            card.style.background = 'rgba(156,163,175,0.08)';
-                                            card.innerHTML = `
-                                                <div style="font-weight:700;font-size:15px;margin-bottom:8px;color:#9ca3af;">&#9203; Request Expired</div>
-                                                <div style="font-size:13px;color:var(--text-secondary);">Nobody confirmed it within 24 hours, so it was not run.</div>`;
-                                        }
-                                    } catch (_) {}
-                                }, 4000);
+                                textDiv.innerHTML = '';
+                                renderApprovalCard(textDiv, evt);
                                 isProcessing = false;
                                 updateSendButton(false);
                                 input.focus();
@@ -3049,11 +2970,11 @@
                                 if (evt.trial_ended) {
                                     const ctaDiv = document.createElement('div');
                                     ctaDiv.className = 'trial-ended-banner';
-                                    ctaDiv.innerHTML = '<a href="/billing" class="upgrade-cta">Keep going now: Starter &mdash; $29/month</a>';
+                                    if (!IOS_APP) ctaDiv.innerHTML = '<a href="/billing" class="upgrade-cta">Keep going now: Starter &mdash; $29/month</a>';
                                     textDiv.parentElement.appendChild(ctaDiv);
                                     const input = document.getElementById('messageInput');
                                     const sendBtn = document.getElementById('sendButton');
-                                    if (input) { input.disabled = true; input.placeholder = 'Free credits used for this month — they refill next month, or upgrade'; }
+                                    if (input) { input.disabled = true; input.placeholder = IOS_APP ? 'Free credits used for this month — they refill next month' : 'Free credits used for this month — they refill next month, or upgrade'; }
                                     if (sendBtn) sendBtn.disabled = true;
                                 }
                                 loadConversations();
@@ -3262,6 +3183,22 @@
             const button = document.getElementById('sendButton');
             button.disabled = disabled;
             button.textContent = disabled ? 'Sending...' : 'Send';
+            announceReply(disabled);
+        }
+
+        // Screen readers aren't told about text that streams into the page, so say when a
+        // reply starts and read it once it's complete.
+        function announceReply(working) {
+            const live = document.getElementById('replyAnnouncer');
+            if (!live) return;
+            if (working) { live.textContent = 'Working on it.'; return; }
+            const replies = document.querySelectorAll('#chatContainer .message.agent .message-text');
+            const last = replies.length ? replies[replies.length - 1].innerText.trim() : '';
+            if (!last) return;
+            live.textContent = '';
+            setTimeout(() => {
+                live.textContent = 'Reply: ' + (last.length > 600 ? last.slice(0, 600) + '... The full reply is in the conversation.' : last);
+            }, 100);
         }
 
         // ===== CRISIS RESPONSE HANDLER =====
@@ -3520,7 +3457,7 @@
                     <div class="message-text">
                         <div style="background: var(--glass-bg); border: 1px solid var(--border-subtle); border-radius: 16px; padding: 28px; max-width: 480px;">
                             <div style="display: flex; align-items: center; gap: 16px; margin-bottom: 24px; padding-bottom: 20px; border-bottom: 1px solid var(--border-subtle);">
-                                <div style="width: 56px; height: 56px; background: var(--gradient-primary); border-radius: 14px; display: flex; align-items: center; justify-content: center; font-family: 'IBM Plex Mono', monospace; font-weight: 700; font-size: 28px; color: white; box-shadow: 0 8px 24px rgba(255, 107, 53, 0.3);">D</div>
+                                <div style="width: 56px; height: 56px; background: var(--gradient-primary); border-radius: 14px; display: flex; align-items: center; justify-content: center; font-family: 'IBM Plex Mono', monospace; font-weight: 700; font-size: 28px; color: var(--on-accent, #0a0e1a); box-shadow: 0 8px 24px rgba(255, 107, 53, 0.3);">D</div>
                                 <div>
                                     <div style="font-family: 'Syne', sans-serif; font-size: 24px; font-weight: 800; background: linear-gradient(135deg, var(--accent-primary), var(--accent-electric)); -webkit-background-clip: text; -webkit-text-fill-color: transparent; background-clip: text;">DevOps Agent</div>
                                     <div style="font-family: 'IBM Plex Mono', monospace; font-size: 14px; color: var(--text-tertiary); letter-spacing: 1px;">AI-POWERED AUTOMATION</div>
@@ -3707,7 +3644,9 @@
             if (!w || w.credits_remaining == null) return;
             if (_lastLowCreditWarned === w.credits_remaining) return;
             _lastLowCreditWarned = w.credits_remaining;
-            if (typeof showToast === 'function') showToast(w.message, 'info');
+            const n = w.credits_remaining;
+            const msg = IOS_APP ? `You have ${n} credit${n === 1 ? '' : 's'} left this month. Each message costs 1.` : w.message;
+            if (typeof showToast === 'function') showToast(msg, 'info');
         }
 
         // Contact Widget Functions
@@ -4112,9 +4051,9 @@
         // Init learning mode on page load
         document.addEventListener('DOMContentLoaded', initLearningMode);
 
-        // Approvals nav badge — polled only for approvers/admins (fetching for
-        // everyone produced a 403 console error every 30s for regular users)
-        {% if current_user.is_authenticated and current_user.role in ('approver', 'admin') %}
+        // Approvals nav link and badge, for every signed-in user: the count covers
+        // requests they review and their own requests only they can confirm.
+        {% if current_user.is_authenticated %}
         (function() {
             function refreshApprovalsBadge() {
                 fetch('/api/approvals/count')
@@ -4131,7 +4070,7 @@
                             badge.style.display = 'none';
                         }
                     })
-                    .catch(() => {/* not an approver — keep link hidden */});
+                    .catch(() => {});
             }
             document.addEventListener('DOMContentLoaded', refreshApprovalsBadge);
             setInterval(refreshApprovalsBadge, 30000);
@@ -4240,13 +4179,32 @@
                 const riskEl = document.getElementById('safetyModalRisk');
                 riskEl.textContent = riskLevel.toUpperCase() + ' RISK';
                 riskEl.className = 'safety-modal-risk risk-' + riskLevel.toLowerCase();
+                _safetyReturnFocus = document.activeElement;
                 document.getElementById('safetyModalOverlay').classList.add('open');
+                // Start on Cancel, so a stray Enter never confirms a risky action.
+                setTimeout(() => { const c = document.querySelector('.safety-modal-cancel'); if (c) c.focus(); }, 50);
             });
         }
+
+        let _safetyReturnFocus = null;
+        document.addEventListener('keydown', (e) => {
+            const overlay = document.getElementById('safetyModalOverlay');
+            if (!overlay || !overlay.classList.contains('open')) return;
+            if (e.key === 'Escape') { e.preventDefault(); safetyModalRespond(false); return; }
+            if (e.key === 'Tab') {
+                // Keep Tab inside the dialog while it is open.
+                const items = [...overlay.querySelectorAll('button')];
+                const i = items.indexOf(document.activeElement);
+                e.preventDefault();
+                items[(i + (e.shiftKey ? items.length - 1 : 1)) % items.length].focus();
+            }
+        });
 
         function safetyModalRespond(confirmed) {
             document.getElementById('safetyModalOverlay').classList.remove('open');
             if (_safetyResolve) { _safetyResolve(confirmed); _safetyResolve = null; }
+            if (_safetyReturnFocus && _safetyReturnFocus.focus) { try { _safetyReturnFocus.focus(); } catch (_) {} }
+            _safetyReturnFocus = null;
         }
 
         // ── Notification inbox ──────────────────────────────────────────────
@@ -4285,6 +4243,168 @@
                 .catch(() => {});
         }
 
+        // Shows a risky action's confirm/cancel card (streaming event, or the
+        // approvals list returned by the non-streaming /api/chat path).
+        function renderApprovalCard(host, evt) {
+                                const approvalId = evt.approval_id;
+                                const toolLabel = evt.tool_name.replace(/_/g, ' ');
+                                // An AWS permission request: show the exact policy and how it gets added.
+                                const perm = evt.permission || null;
+                                const permHtml = perm ? `
+                                        <div style="font-size:12px;color:var(--text-secondary);margin-bottom:4px;">Policy to add:</div>
+                                        <pre style="font-family:'IBM Plex Mono',monospace;font-size:12px;white-space:pre-wrap;overflow-x:auto;background:rgba(0,0,0,0.2);padding:10px;border-radius:8px;margin:0 0 10px;">${escapeHtml(JSON.stringify(perm.policy, null, 2))}</pre>
+                                        ${perm.sensitive ? `<div style="font-size:13px;color:#ef4444;margin-bottom:10px;">&#9888; Sensitive permission (identity, keys or secret values). DevOps Agent never adds these itself; add it only if you mean the agent to have it.</div>` : ''}
+                                        ${perm.mode === 'self'
+                                            ? `<div style="font-size:13px;color:var(--text-secondary);margin-bottom:14px;">On yes, DevOps Agent adds this to its own role (within the permissions boundary you set) and retries.</div>`
+                                            : `<div style="font-size:13px;color:var(--text-secondary);margin-bottom:6px;">To approve: add it in AWS, then confirm here and DevOps Agent retries.<br>Console: ${escapeHtml((perm.manual||{}).console||'')}</div>
+                                               ${(perm.manual||{}).cli ? `<pre style="font-family:'IBM Plex Mono',monospace;font-size:12px;white-space:pre-wrap;word-break:break-all;background:rgba(0,0,0,0.2);padding:10px;border-radius:8px;margin:0 0 14px;">${escapeHtml(perm.manual.cli)}</pre>` : ''}`}` : '';
+                                const holder = document.createElement('div');
+                                holder.style.marginTop = '12px';
+                                host.appendChild(holder);
+                                holder.innerHTML = `
+                                    <div id="approval-card-${approvalId}" style="border:1px solid rgba(245,158,11,0.4);border-radius:12px;padding:20px;background:rgba(245,158,11,0.08);">
+                                        <div style="font-weight:700;font-size:15px;margin-bottom:8px;color:#f59e0b;">${perm ? '&#128273; AWS permission needed' : '&#9203; Approval Required'}</div>
+                                        <div style="font-family:'IBM Plex Mono',monospace;font-size:13px;color:var(--accent-primary);margin-bottom:6px;">${escapeHtml(perm ? perm.action : evt.tool_name)}</div>
+                                        <div style="font-size:13px;color:var(--text-secondary);margin-bottom:14px;">${escapeHtml(evt.risk_reason)}</div>${permHtml}
+                                        <div id="approval-wait-${approvalId}" style="font-size:13px;color:var(--text-secondary);display:flex;align-items:center;gap:8px;">
+                                            Waiting for an approver
+                                            <span class="approval-dots">&#8226;&#8226;&#8226;</span>
+                                        </div>
+                                    </div>`;
+                                // Solo accounts confirm their own risky actions.
+                                fetch(`/api/approvals/${approvalId}/status`).then(r => r.ok ? r.json() : null).then(s => {
+                                    if (!s || !s.can_confirm) return;
+                                    const wait = document.getElementById(`approval-wait-${approvalId}`);
+                                    if (!wait) return;
+                                    wait.innerHTML = `
+                                        <span>${perm ? 'Add this permission and retry?' : 'This action needs your confirmation before it runs.'}</span>
+                                        <button type="button" data-act="confirm" style="padding:6px 14px;border-radius:8px;border:1px solid rgba(16,185,129,0.35);background:rgba(16,185,129,0.15);color:#10b981;font-weight:600;cursor:pointer;">${perm ? (perm.mode === 'self' ? 'Yes, add it &amp; retry' : 'I added it, retry') : 'Confirm &amp; run'}</button>
+                                        <button type="button" data-act="cancel" style="padding:6px 14px;border-radius:8px;border:1px solid rgba(239,68,68,0.35);background:rgba(239,68,68,0.12);color:#ef4444;font-weight:600;cursor:pointer;">${perm ? 'No' : 'Cancel'}</button>`;
+                                    wait.style.flexWrap = 'wrap';
+                                    wait.querySelectorAll('button').forEach(btn => btn.addEventListener('click', async () => {
+                                        wait.querySelectorAll('button').forEach(b => b.disabled = true);
+                                        const act = btn.dataset.act;
+                                        try {
+                                            const res = await fetch(`/api/approvals/${approvalId}/${act}`, {
+                                                method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'
+                                            });
+                                            const d = await res.json();
+                                            if (d.success) {
+                                                wait.innerHTML = act === 'confirm' ? 'Starting…' : 'Cancelling…';
+                                                _pollNow();
+                                                return;
+                                            }
+                                        } catch (_) { /* fall through: ask the server what actually happened */ }
+                                        // The click may have gone through even if the reply was lost, so
+                                        // check before offering the buttons again (a second click used to
+                                        // report "already approved" while nothing visibly happened).
+                                        const s = await fetch(`/api/approvals/${approvalId}/status`).then(r => r.ok ? r.json() : null).catch(() => null);
+                                        if (s && s.status !== 'pending') { _pollNow(); return; }
+                                        wait.querySelector('span').textContent = "Couldn't reach the server. Nothing has run yet; try again.";
+                                        wait.querySelectorAll('button').forEach(b => b.disabled = false);
+                                    }));
+                                }).catch(() => {});
+                                // Animate the dots
+                                let _dotState = 0;
+                                const _dotAnim = setInterval(() => {
+                                    const dots = holder.querySelector('.approval-dots');
+                                    if (!dots) return;  // dots come and go as the status text changes
+                                    _dotState = (_dotState + 1) % 4;
+                                    dots.textContent = '\u25cf'.repeat(_dotState) || '\u00b7\u00b7\u00b7';
+                                }, 600);
+                                // Poll for status change
+                                let _polling = false;
+                                const _poll = async () => {
+                                    if (_polling) return;
+                                    _polling = true;
+                                    try {
+                                        const r = await fetch(`/api/approvals/${approvalId}/status`);
+                                        if (!r.ok) return;
+                                        const s = await r.json();
+                                        if (s.status === 'pending') return;
+                                        const card = document.getElementById(`approval-card-${approvalId}`);
+                                        if (!card) { clearInterval(_pollInterval); clearInterval(_dotAnim); return; }
+                                        if (s.status === 'approved') {
+                                            // Running on the server: show that it is alive and for how long.
+                                            const wait = document.getElementById(`approval-wait-${approvalId}`);
+                                            const started = s.decided_at ? Date.parse(s.decided_at) : Date.now();
+                                            const secs = Math.max(0, Math.round((Date.now() - started) / 1000));
+                                            const elapsed = secs < 60 ? `${secs}s` : `${Math.floor(secs/60)}m ${String(secs%60).padStart(2,'0')}s`;
+                                            if (wait) {
+                                                wait.innerHTML = `<span>Running in your account (${elapsed}). You can leave this page; the result is saved to this chat.</span>
+                                                    <span class="approval-dots">&#8226;&#8226;&#8226;</span>`;
+                                            }
+                                            return;
+                                        }
+                                        clearInterval(_pollInterval);
+                                        clearInterval(_dotAnim);
+                                        if (s.status === 'executed') {
+                                            const res = s.execution_result || {};
+                                            const ok = res.success !== false;
+                                            card.style.borderColor = ok ? 'rgba(16,185,129,0.4)' : 'rgba(239,68,68,0.4)';
+                                            card.style.background = ok ? 'rgba(16,185,129,0.08)' : 'rgba(239,68,68,0.08)';
+                                            card.innerHTML = `
+                                                <div style="font-weight:700;font-size:15px;margin-bottom:8px;color:${ok?'#10b981':'#ef4444'};">${ok?(s.approver_id === s.requester_id ? '&#10003; Confirmed and run' : '&#10003; Approved and run'):'&#10007; It ran, but failed'}</div>
+                                                <div style="font-size:14px;margin-bottom:8px;">${escapeHtml(s.summary || (ok ? 'Finished.' : (res.error || 'Failed.')))}</div>
+                                                ${s.can_download ? `<div style="margin-bottom:8px;"><a href="${escapeHtml(s.download_url)}" download style="color:#ff6b35;font-weight:600;">Download ${escapeHtml((res.download_file || {}).filename || 'the result')}</a> <span style="font-size:12px;color:var(--text-secondary);">(once only; it is not saved anywhere else)</span></div>` : ''}
+                                                <details><summary style="cursor:pointer;font-size:12px;color:var(--text-secondary);">Details</summary>
+                                                <div style="font-family:'IBM Plex Mono',monospace;font-size:12px;color:var(--text-secondary);white-space:pre-wrap;overflow-x:auto;margin-top:6px;">${escapeHtml(JSON.stringify(res, null, 2))}</div></details>
+                                                <div class="approval-continue" style="margin-top:10px;font-size:13px;color:var(--text-secondary);"></div>`;
+                                            continueAfterApproval(approvalId, card.querySelector('.approval-continue'));
+                                        } else if (s.status === 'rejected' && s.approver_id === s.requester_id) {
+                                            card.style.borderColor = 'rgba(156,163,175,0.4)';
+                                            card.style.background = 'rgba(156,163,175,0.08)';
+                                            card.innerHTML = `
+                                                <div style="font-weight:700;font-size:15px;margin-bottom:8px;color:#9ca3af;">Cancelled</div>
+                                                <div style="font-size:13px;color:var(--text-secondary);">You cancelled this request. Nothing was changed.</div>`;
+                                        } else if (s.status === 'rejected') {
+                                            card.style.borderColor = 'rgba(239,68,68,0.4)';
+                                            card.style.background = 'rgba(239,68,68,0.08)';
+                                            card.innerHTML = `
+                                                <div style="font-weight:700;font-size:15px;margin-bottom:8px;color:#ef4444;">&#10007; Request Rejected</div>
+                                                <div style="font-size:13px;color:var(--text-secondary);">Rejected by ${escapeHtml(s.approver_name||'approver')}.${s.approver_note?' Note: '+escapeHtml(s.approver_note):''}</div>`;
+                                        } else if (s.status === 'expired') {
+                                            card.style.borderColor = 'rgba(156,163,175,0.4)';
+                                            card.style.background = 'rgba(156,163,175,0.08)';
+                                            card.innerHTML = `
+                                                <div style="font-weight:700;font-size:15px;margin-bottom:8px;color:#9ca3af;">&#9203; Request Expired</div>
+                                                <div style="font-size:13px;color:var(--text-secondary);">Nobody confirmed it within 24 hours, so it was not run.</div>`;
+                                        }
+                                    } catch (_) {
+                                    } finally {
+                                        _polling = false;
+                                    }
+                                };
+                                const _pollInterval = setInterval(_poll, 4000);
+                                function _pollNow() { setTimeout(_poll, 800); }
+        }
+
+        // After an approved action finishes, let the agent pick the task back up.
+        // It sees the result, which was saved to this conversation.
+        const _continuedApprovals = new Set();
+        const APPROVAL_CONTINUE_TEXT = 'The approved action has finished (result above). Please continue with the task.';
+        function continueAfterApproval(approvalId, slot) {
+            if (_continuedApprovals.has(approvalId)) return;
+            const input = document.getElementById('messageInput');
+            const showButton = (why) => {
+                if (!slot) return;
+                slot.innerHTML = `${why ? escapeHtml(why) + ' ' : ''}<button type="button" style="padding:6px 14px;border-radius:8px;border:1px solid rgba(255,107,53,0.35);background:rgba(255,107,53,0.12);color:var(--accent-primary);font-weight:600;cursor:pointer;">Continue</button>`;
+                slot.querySelector('button').addEventListener('click', () => {
+                    if (isProcessing) { slot.textContent = 'The agent is still answering. Continue will be offered again in a moment.'; setTimeout(() => showButton(''), 4000); return; }
+                    _continuedApprovals.add(approvalId);
+                    slot.textContent = 'Continuing…';
+                    input.value = APPROVAL_CONTINUE_TEXT;
+                    sendMessage();
+                });
+            };
+            // Never overwrite something the user is typing, and never interrupt a reply.
+            if (isProcessing || (input && input.value.trim())) { showButton(''); return; }
+            _continuedApprovals.add(approvalId);
+            if (slot) slot.textContent = 'Continuing…';
+            input.value = APPROVAL_CONTINUE_TEXT;
+            sendMessage();
+        }
+
         function renderNotifications(notifs) {
             const list = document.getElementById('notifList');
             if (!notifs || notifs.length === 0) {
@@ -4302,7 +4422,9 @@
                 bodyEl.className = 'notif-item-body';
                 bodyEl.textContent = n.body;
                 // Build safe HTML
-                return `<div class="notif-item${unreadClass}" onclick="handleNotifClick(${n.id}, ${JSON.stringify(n.link || '')})">
+                // data-* attributes, not an inline onclick: JSON.stringify(link) puts
+                // double quotes inside onclick="...", which broke every notification click.
+                return `<div class="notif-item${unreadClass}" data-notif-id="${Number(n.id)}" data-notif-link="${String(n.link || '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';')}" role="button" tabindex="0">
                     <div class="notif-dot ${dotClass}"></div>
                     <div>
                         <div class="notif-item-title">${escapeHtml(n.title)}</div>
@@ -4327,9 +4449,15 @@
             return Math.floor(diff / 86400) + 'd ago';
         }
 
+        document.addEventListener('click', function(e) {
+            const item = e.target.closest && e.target.closest('.notif-item[data-notif-id]');
+            if (!item) return;
+            handleNotifClick(parseInt(item.dataset.notifId, 10), item.dataset.notifLink || '');
+        });
+
         function handleNotifClick(id, link) {
             fetch('/api/notifications/read', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({id})});
-            if (link) window.location.href = link;
+            if (link && link.startsWith('/') && !link.startsWith('//')) window.location.href = link;
             else fetchNotifications();
         }
 
@@ -4419,6 +4547,7 @@
             if (att.isImage) {
                 const img = document.createElement('img');
                 img.src = att.data;
+                img.alt = '';  // decorative: the file name is shown next to it
                 badge.appendChild(img);
             }
             const nameSpan = document.createElement('span');
@@ -4427,8 +4556,10 @@
             badge.appendChild(nameSpan);
             const rmBtn = document.createElement('button');
             rmBtn.className = 'attachment-remove';
+            rmBtn.type = 'button';
             rmBtn.textContent = '×';
             rmBtn.title = 'Remove';
+            rmBtn.setAttribute('aria-label', 'Remove ' + att.name);
             rmBtn.onclick = function() {
                 _pendingAttachments[idx] = null;
                 badge.remove();
@@ -4467,20 +4598,20 @@
 
     <!-- Safety Confirmation Modal (Feature 2) -->
     <div class="safety-modal-overlay" id="safetyModalOverlay">
-        <div class="safety-modal">
-            <div class="safety-modal-title">⚠️ Confirm Operation</div>
+        <div class="safety-modal" role="alertdialog" aria-modal="true" aria-labelledby="safetyModalTitle" aria-describedby="safetyModalDesc">
+            <div class="safety-modal-title" id="safetyModalTitle"><span aria-hidden="true">⚠️</span> Confirm Operation</div>
             <div class="safety-modal-body" id="safetyModalDesc">This operation requires confirmation.</div>
             <div class="safety-modal-tool" id="safetyModalTool"></div>
             <div><span class="safety-modal-risk" id="safetyModalRisk"></span></div>
             <div class="safety-modal-actions">
-                <button class="safety-modal-cancel" onclick="safetyModalRespond(false)">Cancel</button>
-                <button class="safety-modal-confirm" onclick="safetyModalRespond(true)">Confirm</button>
+                <button type="button" class="safety-modal-cancel" onclick="safetyModalRespond(false)">Cancel</button>
+                <button type="button" class="safety-modal-confirm" onclick="safetyModalRespond(true)">Confirm</button>
             </div>
         </div>
     </div>
 
     <!-- Notification Panel -->
-    <div class="notif-panel" id="notifPanel">
+    <div class="notif-panel" id="notifPanel" role="region" aria-label="Notifications">
         <div class="notif-panel-header">
             <span>Notifications</span>
             <div class="notif-panel-actions">
@@ -4552,5 +4683,8 @@
         </div>
     </div>
 
+{% if ios_app %}<script src="{{ url_for('static', filename='js/vendor/capacitor-8.5.3.js') }}" defer></script><script src="{{ url_for('static', filename='js/native_app.js') }}" defer></script>{% endif %}
+{% if ios_app %}<script src="{{ url_for('static', filename='js/ai_consent.js') }}" defer></script>{% endif %}
+<script src="{{ url_for('static', filename='js/a11y.js') }}" defer></script>
 </body>
 </html>
