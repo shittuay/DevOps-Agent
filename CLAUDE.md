@@ -477,6 +477,13 @@ path to disclose a live cloud secret and doesn't need this.
 (`CURRICULUM_MODEL`/`KIMI_MODEL`) is unavailable. Provider errors go through
 `_friendly_ai_error()`; never echo `str(e)` to the page. Hardcoded `moonshot-v1-*` ids that Moonshot
 had retired broke both features until 2026-10-13 (see CLAUDE_RUNBOOK.md).
+The Coach stream goes through `_sse_with_keepalive()`, which sends an SSE comment at once and
+every `COACH_KEEPALIVE_SECONDS` (15). kimi-k3's reasoning is not forwarded, so without it nothing
+was written until the first answer token, and a think over ~100s ended in a Cloudflare 524
+(2026-12-16). Quiz generation uses `_json_after_keepalive()`: spaces every 15s, then the JSON
+(leading whitespace is valid JSON). Its 200 is committed before the model answers, so errors are
+`{'error': ...}` in a 200 body; the page checks `data.error`. The model call runs on a thread with
+no request context; the cache and `_save_pending_quiz` run afterwards on the request thread.
 
 ## Safety System (`src/agent/safety.py`)
 
