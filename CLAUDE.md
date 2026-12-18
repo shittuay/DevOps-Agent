@@ -2383,7 +2383,6 @@ after five failures still does. Duplicates left by three parallel reviews mergin
 were removed (`AI_ENDPOINTS`, `query_bigquery` in `safety.py`). Guard:
 `tests/test_review_2026_11_18.py`.
 
-Still open: sandbox mode is ignored on `api/v1` and `/v1/agent`.
 2026-11-28 (owner request) **signup no longer reveals which emails have accounts.** A valid form
 always shows the same "Check your email" page (`_render_check_email`). A new account is created
 but **not signed in**; the verification link finishes setup and the user signs in (the link never
@@ -2402,19 +2401,12 @@ make someone else owner first. Guard: `tests/test_org_last_owner.py`. Noted, not
 `.env.example`'s `POSTGRES_USER`/`POSTGRES_DB` (`de`, edited on main 2026-11-25) no longer match
 its own `DATABASE_URL` (`devops`/`devops_agent`), and `Organization.owner_id` is not updated when
 ownership moves.
-Still open: sandbox mode is ignored on `api/v1` and `/v1/agent`; `POST /api/push/devices` moves a
-known APNs token to any signed-in account; signup says "Email already registered". (An org's only
-owner demoting or removing themselves was fixed 2026-11-29.)
-known APNs token to any signed-in account; signup says "Email already registered". (The only
-owner demoting or removing themselves was fixed 2026-12-01.)
 2026-12-01 scheduled review: **an organization always keeps an owner.** The only active owner can
 no longer demote or remove themselves (route flash + `MultiTenancyService.is_last_owner()` checked
 in `update_member_role`/`remove_member`); make someone else owner first. `/api/stripe/status`
 (platform billing config, no callers) is `@admin_required`. Billing API handlers and the global 500
 handler's `/api/stripe|subscription|credits` branch no longer return `str(e)`; errors are logged.
 Guard: `tests/test_review_2026_12_01.py`.
-Still open: `POST /api/push/devices` moves a known APNs token to any signed-in account; signup
-says "Email already registered". (Sandbox on the APIs and the last-owner check: fixed 2026-12-09.)
 2026-11-19 scheduled review: **the generic read escape hatches no longer hand out secrets
 unconfirmed.** `aws_api_read('secretsmanager','get_secret_value')`, `ssm get_parameter(s)` (SecureString
 plaintext), STS/SSO/ECR/Redshift credential calls, `azure_api_read` on a `*key*`/`*credential*`/`*sas*`
@@ -2513,6 +2505,21 @@ submit only stops edited questions, not a learner reading the answers; passing o
 module complete. `_quiz_cache` is per-process and unbounded by module count (fine: the curriculum
 is fixed).
 
+2026-12-18 scheduled review: **merge debris from the parallel "last owner" PRs is gone.** #346,
+#347 and #349 fixed the same bug and were all merged (2026-12-17), leaving three
+`update_member_role` definitions in `services/multi_tenancy.py` (only the last ran), stacked
+docstrings, a second helper `routes/organizations._is_last_owner`, and four flash messages per
+refusal. One `MultiTenancyService.is_last_owner()` and one `_LAST_OWNER_MESSAGE` now. Stale
+"Still open" lines that named already-fixed items were removed from this file.
+`tests/test_review_2026_12_18.py` fails the build on **any** function redefined in one scope or a
+second docstring, anywhere in the repo, so the next duplicate merge is caught. Close duplicate
+PRs instead of merging them. `test_dangerous_commands.py` no longer needs `kubectl` installed.
+Noted, not changed: `execute_command`'s allowlist (host-local, `DEVOPS_AGENT_HOST_TOOLS` only,
+approval required) says it excludes execution environments, but `env <prog>`, `find -exec`,
+`awk 'BEGIN{system()}'`, `sed e`, `make`, `git -c core.pager=` and `docker run -v /:/h` all run
+arbitrary programs, and `env`/`printenv` print the server's secrets (`ANTHROPIC_API_KEY`,
+`SECRET_KEY`) into the chat. The approval prompt is the real control; the comment overstates it.
+
 2026-12-16 scheduled review: **Drift works for ordinary accounts.** Capture from AWS, Run
 Drift Scan, add/remove baseline and Terraform import (`routes/drift.py`) were `@approver_required`,
 the *platform* role only a platform admin can grant, so every customer got "Approver access
@@ -2551,8 +2558,6 @@ reads only with `WithDecryption`, as the tool does: a plain `get_parameter` on
 The gate still fires for calls the tools refuse anyway (the user approves, then gets a
 refusal); pick one policy (refuse, or gate and allow) in a reviewed change.
 
-Still open (not fixed): login messages reveal which accounts exist. Checked 2026-11-19 and no longer open: the map's `esc()` escapes quotes,
-`query_bigquery` is classified (11-14), MCP PKCE (11-12), Settings > Learning XSS (11-11).
 2026-12-06 scheduled review: **SAML SSO logins work and each assertion is single-use.** The
 IdP posts `SAMLResponse` to `/auth/sso/acs` as a cross-site form with no CSRF token, and the
 form-CSRF hook rejected it (303 "session expired"), so no SAML login could finish since
@@ -2574,10 +2579,6 @@ method-name words (`_is_azure_secret_read`), Kubernetes by `secret` in the metho
 `plural=secrets`. The write hatches reject read-shaped names, so there is no unconfirmed way
 round. `gcp_api_read` was checked: Secret Manager's `access` isn't a read prefix, so it already
 goes through `gcp_api_write` and confirmation. Guard: `tests/test_api_read_secret_refusal.py`.
-
-Still open (not fixed): login messages reveal which accounts exist; `POST /api/push/devices`
-moves a known APNs token to any signed-in account. (`query_bigquery` was fixed 2026-11-14; the map's `esc()` now escapes quotes and is not
-used inside inline handlers.)
 
 2026-11-11 scheduled review: **Settings > Learning escapes the session summary** (summary,
 topics, key lessons, domain labels went into `innerHTML` raw; the summary is Haiku output from a
