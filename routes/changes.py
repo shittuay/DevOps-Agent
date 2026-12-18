@@ -489,7 +489,11 @@ def rollback_change(change_id):
         })
 
     except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
+        # The exception text can carry ARNs, account ids or SDK internals; log it, don't send it.
+        db.session.rollback()
+        logger.error(f"Rollback of change #{change.id} failed: {e}", exc_info=True)
+        return jsonify({'success': False, 'error': 'Rollback failed. Check the resource in your '
+                        'cloud console before trying again.'}), 500
 
 
 _DELETE_ACTIONS = ('delete', 'terminate', 'delete_security_group')
