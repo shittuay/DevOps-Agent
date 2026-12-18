@@ -65,6 +65,87 @@ def _friendly_ai_error(exc) -> str:
         return 'The AI model is unavailable right now. Please let support know.'
     return 'Something went wrong while generating a response. Please try again.'
 
+
+# Cloudflare drops a connection that sends nothing for ~100s (HTTP 524). kimi-k3 can reason
+# for longer than that before its first answer token, and its reasoning is not streamed to the
+# page, so the Coach must send something on its own schedule. SSE comment lines are ignored by
+# the page's parser.
+COACH_KEEPALIVE_SECONDS = 15
+SSE_KEEPALIVE = ': keepalive\n\n'
+
+
+def _sse_with_keepalive(events, interval=COACH_KEEPALIVE_SECONDS):
+    """Yield from `events` (run on a worker thread), plus a keep-alive whenever it is quiet.
+
+    The first keep-alive goes out at once so the response headers reach the proxy immediately.
+    `events` must not need the Flask request context: it runs on another thread.
+
+    If the client goes away (the WSGI server closes this generator), the worker stops at its
+    next item and closes `events`, which ends the model stream instead of reading (and paying
+    for) the rest of an answer nobody will see.
+    """
+    import queue
+    import threading
+
+    done = object()
+    stop = threading.Event()
+    q: queue.Queue = queue.Queue()
+
+    def pump():
+        try:
+            for item in events:
+                if stop.is_set():
+                    break
+                q.put(item)
+        finally:
+            close = getattr(events, 'close', None)
+            if close is not None:
+                try:
+                    close()
+                except Exception:  # noqa: BLE001 — best effort; the thread is ending anyway
+                    pass
+            q.put(done)
+
+    threading.Thread(target=pump, daemon=True, name='coach-stream').start()
+    try:
+        yield SSE_KEEPALIVE
+        while True:
+            try:
+                item = q.get(timeout=interval)
+            except queue.Empty:
+                yield SSE_KEEPALIVE
+                continue
+            if item is done:
+                return
+            yield item
+    finally:
+        stop.set()
+
+def _json_after_keepalive(work, finish, interval=COACH_KEEPALIVE_SECONDS):
+    """Run work() on a worker thread, sending a space every `interval` seconds until it ends,
+    then the JSON of finish(result, error). Leading whitespace is valid before a JSON value,
+    so r.json() / json.loads() read the body unchanged. finish() runs on the caller's thread.
+    """
+    import threading
+
+    box = {}
+
+    def run():
+        try:
+            box['result'] = work()
+        except Exception as exc:  # noqa: BLE001 — handed to finish()
+            box['error'] = exc
+
+    worker = threading.Thread(target=run, daemon=True, name='quiz-generate')
+    worker.start()
+    yield ' '
+    while True:
+        worker.join(interval)
+        if not worker.is_alive():
+            break
+        yield ' '
+    yield json.dumps(finish(box.get('result'), box.get('error')))
+
 curriculum_bp = Blueprint('curriculum', __name__, url_prefix='/curriculum')
 
 # Quiz question cache: module_id → (questions_list, expiry_timestamp)
@@ -171,8 +252,8 @@ def api_list():
 @login_required
 def api_update_progress():
     data = request.get_json() or {}
-    module_id = data.get('module_id', '').strip()
-    phase_id = data.get('phase_id', '').strip()
+    module_id = str(data.get('module_id') or '').strip()
+    phase_id = str(data.get('phase_id') or '').strip()
 
     if not module_id or not phase_id:
         return jsonify({'error': 'module_id and phase_id are required'}), 400
@@ -217,8 +298,8 @@ def api_ai_guide():
     from src.agent.guardrails import screen_message
 
     data = request.get_json() or {}
-    module_id = data.get('module_id', '').strip()
-    question = sanitize_input(data.get('question', '').strip())
+    module_id = str(data.get('module_id') or '').strip()
+    question = sanitize_input(str(data.get('question') or '').strip())
 
     if not module_id or not question:
         return jsonify({'error': 'module_id and question are required'}), 400
@@ -271,16 +352,7 @@ def api_ai_guide():
         db.session.commit()
         return jsonify({'error': 'Message blocked by content policy. Repeated violations may result in account suspension.'}), 400
 
-    # Find module context
-    module_ctx = None
-    for phase in CURRICULUM:
-        for module in phase["modules"]:
-            if module["id"] == module_id:
-                module_ctx = {"phase": phase, "module": module}
-                break
-        if module_ctx:
-            break
-
+    module_ctx = _get_module_ctx(module_id)
     if not module_ctx:
         return jsonify({'error': 'Module not found'}), 404
 
@@ -319,14 +391,21 @@ def api_ai_guide():
                 ],
             )
             got_text = False
-            for chunk in stream:
-                if not chunk.choices:
-                    continue
-                # Only the answer is streamed; a reasoning model's reasoning_content is not shown.
-                text = chunk.choices[0].delta.content or ''
-                if text:
-                    got_text = True
-                    yield f"data: {json.dumps({'text': text})}\n\n"
+            try:
+                for chunk in stream:
+                    if not chunk.choices:
+                        continue
+                    # Only the answer is streamed; a reasoning model's reasoning_content is not shown.
+                    text = chunk.choices[0].delta.content or ''
+                    if text:
+                        got_text = True
+                        yield f"data: {json.dumps({'text': text})}\n\n"
+            finally:
+                # Also runs when the learner leaves mid-answer (_sse_with_keepalive closes this
+                # generator): drop the HTTP stream so Moonshot stops generating for us.
+                close = getattr(stream, 'close', None)
+                if close is not None:
+                    close()
 
             if not got_text:
                 logger.warning('AI guide: model %s returned no answer text for module %s', model, module_id)
@@ -340,7 +419,7 @@ def api_ai_guide():
             yield "data: [DONE]\n\n"
 
     return Response(
-        stream_with_context(generate()),
+        stream_with_context(_sse_with_keepalive(generate())),
         mimetype='text/event-stream',
         headers={
             'Cache-Control': 'no-cache',
@@ -406,7 +485,7 @@ def _get_module_ctx(module_id):
 def api_quiz_generate():
     """Ask Claude to generate 5 multiple-choice questions for a module."""
     data = request.get_json() or {}
-    module_id = data.get('module_id', '').strip()
+    module_id = str(data.get('module_id') or '').strip()
 
     ctx = _get_module_ctx(module_id)
     if not ctx:
@@ -427,11 +506,7 @@ def api_quiz_generate():
     if not api_key:
         return jsonify({'error': 'Quiz generation is not configured (missing API key). Please contact support.'}), 503
 
-    try:
-        from openai import OpenAI
-        client = OpenAI(api_key=api_key, base_url="https://api.moonshot.ai/v1")
-
-        prompt = f"""Generate exactly 5 multiple-choice quiz questions for a DevOps student studying:
+    prompt = f"""Generate exactly 5 multiple-choice quiz questions for a DevOps student studying:
 
 Module: {module['title']} (Phase {phase['phase']}: {phase['title']})
 Topics covered: {json.dumps(module['topics'])}
@@ -454,30 +529,41 @@ Rules:
 - Vary difficulty: 2 easy, 2 medium, 1 hard
 - No trick questions — test genuine understanding"""
 
+    def work():
+        # Runs on a worker thread: no request context, no database.
+        from openai import OpenAI
+        client = OpenAI(api_key=api_key, base_url="https://api.moonshot.ai/v1")
         _, response = _create_completion(
             client,
             max_tokens=QUIZ_MAX_TOKENS,
             messages=[{"role": "user", "content": prompt}],
         )
+        return _parse_quiz_questions(response.choices[0].message.content or '')
 
-        questions = _parse_quiz_questions(response.choices[0].message.content or '')
+    def finish(questions, error):
+        # Runs in the request context once the model is done.
+        if isinstance(error, ValueError):  # json.JSONDecodeError is a ValueError
+            logger.error(f"Quiz parse error: {error}")
+            return {'error': 'Failed to parse quiz questions. Please try again.'}
+        if error is not None:
+            logger.error('Quiz generation error (%s, models tried %s): %s', type(error).__name__,
+                         _curriculum_models(), error, exc_info=error)
+            return {'error': _friendly_ai_error(error)}
 
         # Cache for 1 hour (shared across users — questions are per-module)
         _quiz_cache[module_id] = (questions, time.time() + _QUIZ_CACHE_TTL)
-
         # Store questions in DB so submit can't be faked by the client
         # (avoids the ~4 KB Flask cookie session limit that caused silent failures)
         _save_pending_quiz(current_user.id, module_id, questions)
+        return {'success': True, 'questions': questions, 'module_id': module_id}
 
-        return jsonify({'success': True, 'questions': questions, 'module_id': module_id})
-
-    except ValueError as e:  # json.JSONDecodeError is a ValueError
-        logger.error(f"Quiz parse error: {e}")
-        return jsonify({'error': 'Failed to parse quiz questions. Please try again.'}), 500
-    except Exception as e:
-        logger.error('Quiz generation error (%s, models tried %s): %s', type(e).__name__,
-                     _curriculum_models(), e, exc_info=True)
-        return jsonify({'error': _friendly_ai_error(e)}), 502
+    # The headers (and so the 200) go out before the model answers, so failures are reported
+    # in the body as {'error': ...}; the page checks data.error, not the status.
+    return Response(
+        stream_with_context(_json_after_keepalive(work, finish)),
+        mimetype='application/json',
+        headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'},
+    )
 
 
 @curriculum_bp.route('/api/quiz/submit', methods=['POST'])
@@ -485,11 +571,14 @@ Rules:
 def api_quiz_submit():
     """Score a completed quiz and save the attempt."""
     data = request.get_json() or {}
-    module_id = data.get('module_id', '').strip()
+    module_id = str(data.get('module_id') or '').strip()
     user_answers = data.get('answers', [])
 
     if not module_id or not user_answers:
         return jsonify({'error': 'module_id and answers are required'}), 400
+    if not isinstance(user_answers, list) or not all(
+            isinstance(a, int) and not isinstance(a, bool) for a in user_answers):
+        return jsonify({'error': 'answers must be a list of option numbers'}), 400
 
     # Use server-side questions (stored in DB) to prevent score manipulation
     pending = UserPendingQuiz.query.filter_by(

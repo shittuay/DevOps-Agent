@@ -11,6 +11,9 @@ organizations_bp = Blueprint('organizations', __name__, url_prefix='/organizatio
 # since it must never be self-granted by a non-owner admin.
 _ORG_ROLES = {'owner', 'admin', 'member', 'billing', 'viewer'}
 
+_LAST_OWNER_MESSAGE = ('An organization needs at least one owner. '
+                       'Make another member an owner first.')
+
 
 def _is_last_owner(org_id, membership) -> bool:
     """True if `membership` is the organization's only active owner.
@@ -230,6 +233,7 @@ def update_member_role(org_id, user_id):
     if new_role != 'owner' and service.is_last_owner(org_id, user_id):
         flash('An organization needs at least one owner. Make someone else an owner first.',
               'error')
+        flash(_LAST_OWNER_MESSAGE, 'error')
         flash('An organization needs at least one owner. Make someone else owner first.', 'error')
     if new_role != 'owner' and _is_last_owner(org_id, target_membership):
         flash('Make another member an owner first; an organization needs at least one owner.', 'error')
@@ -265,6 +269,7 @@ def remove_member(org_id, user_id):
     if service.is_last_owner(org_id, user_id):
         flash('An organization needs at least one owner. Make someone else an owner first.',
               'error')
+        flash(_LAST_OWNER_MESSAGE, 'error')
         flash('An organization needs at least one owner. Make someone else owner first.', 'error')
     if _is_last_owner(org_id, target_membership):
         flash('Make another member an owner first; an organization needs at least one owner.', 'error')

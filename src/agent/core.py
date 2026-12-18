@@ -932,6 +932,11 @@ class DevOpsAgent:
             'prohibited_scan_types': config.get('pentest.prohibited_scan_types', [])
         }
         self.safety_validator = SafetyValidator(config.dangerous_commands, pentest_config)
+        try:
+            from ..tools.command_tools import configure_dangerous_commands
+            configure_dangerous_commands(config.dangerous_commands)
+        except Exception as e:
+            self.logger.warning(f"Config dangerous_commands not applied (built-in list still enforced): {e}")
         self.tools: Dict[str, Callable] = {}
         self.tool_definitions: List[Dict[str, Any]] = []
         # Category tag per tool name (for progressive tool loading).
@@ -1711,7 +1716,8 @@ class DevOpsAgent:
             self.logger.warning(f"Permission request skipped for {tool_name}: {e}")
             return result
 
-    def _invoke_tool_cached(self, tool_name: str, tool_input: dict) -> Any:
+    def _invoke_tool_cached(self, tool_name: str, tool_input: dict,
+                            handler: Optional[Callable] = None) -> Any:
         """Call a tool handler, with a 60s per-user cache for read-only tools.
 
         Execution Integrity rule 5 (docs/execution-integrity.md): a reasoning
@@ -1722,7 +1728,7 @@ class DevOpsAgent:
         (a stale read that contradicts a just-applied change is worse than a slow
         one — see the Phase 2 verifier). Kill-switch: ``tool_cache.enabled``.
         """
-        handler = self.tools[tool_name]
+        handler = handler or self.tools[tool_name]
         if not self.config.get('tool_cache.enabled', True):
             return handler(**tool_input)
         try:
@@ -1884,6 +1890,54 @@ class DevOpsAgent:
         self._verify_count = 0
         self._iac_fallback_emitted = False
         self._mutation_pairs = []
+
+    def run_tool_direct(self, user_id: Optional[int], tool_name: str, tool_input: dict,
+                        *, conversation_id: Optional[int] = None,
+                        handler: Optional[Callable] = None) -> Any:
+        """Run one tool outside the chat loop, with the same instrumentation.
+
+        The single path for every direct caller: the approve-and-run path
+        (``approval_service._execute_tool``), the MCP connector, and both
+        developer APIs. Each used to call the handler itself and skip some of
+        cache invalidation, read-back verification and the audit row (which
+        also sends the ``resource.created``/``resource.deleted`` webhooks).
+        ``tests/test_direct_tool_execution.py`` fails if a handler is called
+        directly anywhere else.
+
+        Approval gating stays with the caller. ``handler`` is for callers whose
+        tool map is not this agent's registry (MCP, the developer API). A
+        handler that raises is recorded, the user's read cache is dropped, and
+        the exception propagates so each caller keeps its own error response.
+        """
+        tool_input = tool_input or {}
+        self._reset_turn_tool_state()
+        self._set_cloud_user_context(user_id)
+        self._current_user_id = user_id
+        self._current_conversation_id = conversation_id
+        try:
+            try:
+                result = self._invoke_tool_cached(tool_name, tool_input, handler=handler)
+            except Exception as e:
+                self._record_tool_call(tool_name, {'success': False, 'error': str(e)}, outcome='raised')
+                self._invalidate_user_read_cache(user_id)
+                raise
+            # Same order as the chat loop sites: record, verify, then audit, so
+            # a destructive audit row can include the verification result.
+            self._record_tool_call(tool_name, result, outcome='ran')
+            result = self._verify_and_annotate(tool_name, tool_input, result)
+            self._audit_infrastructure_change(tool_name, tool_input, result)
+            return result
+        finally:
+            self._current_user_id = None
+            self._current_conversation_id = None
+            self._clear_cloud_user_context()
+
+    def _invalidate_user_read_cache(self, user_id: Optional[int]) -> None:
+        try:
+            from services.tool_cache import READ_CACHE
+            READ_CACHE.invalidate_user(user_id)
+        except Exception as e:
+            self.logger.warning(f"read-cache invalidation failed for user {user_id}: {e}")
 
     @property
     def last_tool_calls(self) -> List[Dict[str, Any]]:

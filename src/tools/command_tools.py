@@ -30,6 +30,44 @@ _ALLOWED_BINARIES: frozenset = frozenset({
     'systemctl', 'service',
 })
 
+# Commands refused outright, even after approval. Config's
+# safety.dangerous_commands adds to this list (configure_dangerous_commands)
+# and can never remove a built-in entry.
+_BUILTIN_DANGEROUS_COMMANDS: tuple = (
+    'rm -rf /', 'rm -rf *', 'drop database', 'delete all',
+    'mkfs', 'dd if=', '> /dev/sda',
+)
+_dangerous_commands: tuple = _BUILTIN_DANGEROUS_COMMANDS
+
+
+def configure_dangerous_commands(extra: Optional[List[str]]) -> None:
+    """Add config's safety.dangerous_commands to the built-in blocklist."""
+    global _dangerous_commands
+    added = tuple(p for p in (extra or []) if isinstance(p, str) and p.strip())
+    _dangerous_commands = _BUILTIN_DANGEROUS_COMMANDS + added
+
+
+def _normalize(text: str) -> str:
+    return ' '.join(text.lower().split())
+
+
+def _dangerous_match(command: str) -> Optional[str]:
+    """The blocklisted pattern this command contains, or None.
+
+    Checks the raw text and the shell-split form, so quoting ("rm" -rf /) or
+    extra spaces can't hide a match.
+    """
+    forms = [_normalize(command)]
+    try:
+        forms.append(_normalize(' '.join(shlex.split(command))))
+    except ValueError:
+        pass
+    for pattern in _dangerous_commands:
+        needle = _normalize(pattern)
+        if needle and any(needle in form for form in forms):
+            return pattern
+    return None
+
 
 def execute_command(
     command: str,
@@ -52,6 +90,21 @@ def execute_command(
     start_time = time.time()
 
     logger.info(f"Executing command: {command}")
+
+    blocked = _dangerous_match(command)
+    if blocked:
+        logger.warning(f"Blocked dangerous command (matches '{blocked}'): {command}")
+        return {
+            'success': False,
+            'command': command,
+            'stdout': '',
+            'stderr': f"Refused: the command matches the dangerous pattern '{blocked}'. "
+                      "This is never run, even with approval.",
+            'exit_code': -1,
+            'execution_time_ms': 0,
+            'dry_run': dry_run,
+            'error': 'dangerous_command',
+        }
 
     if dry_run:
         return {

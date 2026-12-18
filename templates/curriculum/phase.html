@@ -888,7 +888,9 @@ function openQuiz(moduleId, moduleTitle) {
         document.getElementById('quizModalSub').textContent = `${data.questions.length} questions`;
         showQuestion(0);
     })
-    .catch(e => showQuizError(e.message));
+    // The server answers 200 at once and sends the quiz when it is ready, so a dropped
+    // connection shows up as an unreadable body rather than an HTTP error.
+    .catch(() => showQuizError('The quiz could not be loaded (the connection dropped). Please try again.'));
 }
 
 function closeQuiz() {
