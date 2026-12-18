@@ -11,7 +11,7 @@ import logging
 from services.drift_detection import (
     get_drift_service, BaselineResource, ResourceType, DriftSeverity, DriftScanError
 )
-from services.rbac import approver_required
+from services.rbac import write_required
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +63,7 @@ def view_report(report_id: str):
 
 @drift_bp.route('/api/scan', methods=['POST'])
 @login_required
-@approver_required
+@write_required
 def api_scan():
     """API: Trigger a drift detection scan."""
     service = get_drift_service()
@@ -97,7 +97,7 @@ def api_scan():
 
 @drift_bp.route('/api/baselines/capture', methods=['POST'])
 @login_required
-@approver_required
+@write_required
 def api_capture_baselines():
     """API: Snapshot the user's live cloud resources as baselines.
 
@@ -221,7 +221,7 @@ def api_list_baselines():
 
 @drift_bp.route('/api/baselines', methods=['POST'])
 @login_required
-@approver_required
+@write_required
 def api_add_baseline():
     """API: Add a baseline resource."""
     data = request.get_json()
@@ -261,7 +261,7 @@ def api_add_baseline():
 
 @drift_bp.route('/api/baselines/<resource_type>/<resource_id>', methods=['DELETE'])
 @login_required
-@approver_required
+@write_required
 def api_delete_baseline(resource_type: str, resource_id: str):
     """API: Delete a baseline resource."""
     try:
@@ -282,7 +282,7 @@ def api_delete_baseline(resource_type: str, resource_id: str):
 
 @drift_bp.route('/api/import/terraform', methods=['POST'])
 @login_required
-@approver_required
+@write_required
 def api_import_terraform():
     """API: Import baselines from Terraform state."""
     data = request.get_json()

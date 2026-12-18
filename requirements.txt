@@ -32,7 +32,7 @@ qrcode==7.4.2
 Pillow==12.3.0  # 13.x needs Python >=3.11; the server venv is still 3.10 (raise only after server-python.yml upgrade succeeds)
 
 # API & HTTP
-anthropic==0.72.0
+anthropic==2.20.0
 openai==2.45.0
 requests==2.33.0
 urllib3==2.8.0

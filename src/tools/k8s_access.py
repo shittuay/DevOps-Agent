@@ -125,10 +125,27 @@ def _sts_endpoint(region: str) -> str:
     return f'https://sts.{region}.{suffix}'
 
 
+_ca_dir: Optional[str] = None
+_ca_dir_lock = threading.Lock()
+
+
+def _private_ca_dir() -> str:
+    """A 0700 directory owned by this process, created once.
+
+    A fixed folder under the shared temp dir could be pre-created by another local
+    account, which could then plant a CA under the expected file name and have the
+    EKS connection trust it (and receive the user's bearer token).
+    """
+    global _ca_dir
+    with _ca_dir_lock:
+        if _ca_dir is None or not os.path.isdir(_ca_dir):
+            _ca_dir = tempfile.mkdtemp(prefix='devops-agent-eks-ca-')
+        return _ca_dir
+
+
 def _ca_file(ca_b64: str) -> str:
     ca = base64.b64decode(ca_b64)
-    folder = os.path.join(tempfile.gettempdir(), 'devops-agent-eks-ca')
-    os.makedirs(folder, exist_ok=True)
+    folder = _private_ca_dir()
     path = os.path.join(folder, hashlib.sha256(ca).hexdigest() + '.crt')
     if not os.path.exists(path):
         fd, tmp = tempfile.mkstemp(dir=folder)
