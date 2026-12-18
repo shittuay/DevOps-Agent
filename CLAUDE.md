@@ -2384,6 +2384,8 @@ were removed (`AI_ENDPOINTS`, `query_bigquery` in `safety.py`). Guard:
 `tests/test_review_2026_11_18.py`.
 
 Still open: sandbox mode is ignored on `api/v1` and `/v1/agent`; `POST /api/push/devices` moves a
+known APNs token to any signed-in account; signup says "Email already registered". (An org's only
+owner demoting or removing themselves was fixed 2026-11-29.)
 known APNs token to any signed-in account; signup says "Email already registered". (The only
 owner demoting or removing themselves was fixed 2026-12-01.)
 2026-12-01 scheduled review: **an organization always keeps an owner.** The only active owner can
@@ -2567,6 +2569,11 @@ non-numeric deltas (one used to 500 the whole summary). It also sends the transc
 Anthropic, so it is now in `AI_ENDPOINTS` and the app's consent screen. Guard:
 `tests/test_learning_summary_hardening.py`.
 
+2026-11-29 scheduled review: **an organization always keeps an owner.** Its only owner could
+demote or remove themselves, leaving a team nobody could hand ownership to.
+`MultiTenancyService.is_last_owner()` is checked by `update_member_role()` / `remove_member()`
+(service and routes); name another owner first. `core.py`'s Kimi rate-limit retry now goes
+through `kimi_create_with_fallback` too. Guard: `tests/test_review_2026_11_29.py`.
 2026-12-02 scheduled review: **the API-gateway pages' buttons work.** `/api-gateway/webhooks/<id>/test`,
 `/toggle`, `/delete` and `/api-gateway/keys/<id>/revoke` are called with `fetch()` by the Webhooks, API
 Keys, dashboard and Settings pages, but only ever redirected to HTML, so Test failed inside
