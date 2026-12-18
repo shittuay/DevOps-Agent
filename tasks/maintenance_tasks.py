@@ -191,7 +191,7 @@ def generate_usage_report(self, period: str = 'daily'):
                     Conversation.created_at >= start_date
                 ).count(),
                 'total_messages': ChatMessage.query.filter(
-                    ChatMessage.created_at >= start_date
+                    ChatMessage.timestamp >= start_date
                 ).count(),
                 'active_subscriptions': UserSubscription.query.filter(
                     UserSubscription.is_active == True

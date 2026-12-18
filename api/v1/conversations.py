@@ -75,6 +75,7 @@ def _get_conversation_history(user_id, conversation_id):
     return [{'role': m.role, 'content': m.content} for m in prior]
 
 
+
 def _process_message(agent, message, conversation_history, preferences_context, user_id, model_config, trial_context=None, sandbox_mode=False):
     """Process a message through the appropriate AI provider with failover."""
     from services.chat_service import process_free_tier_chat, is_anthropic_error
@@ -384,10 +385,11 @@ def send_message(conversation_id):
         # Deduct credit only after successful AI response
         subscription.use_credit()
     except Exception as e:
-        response = f"Error processing request: {str(e)}"
+        logger.error(f"API v1 message error for user {user_id}: {e}", exc_info=True)
+        response = "Sorry, something went wrong while processing that request. Please try again."
         actual_mc = model_config
         success = False
-        error_msg = str(e)
+        error_msg = str(e)[:500]
 
     is_first = conversation.title == 'New Chat'
 
@@ -701,7 +703,7 @@ def api_v1_chat_stream():
 
         except Exception as e:
             logger.error(f"Stream error: {e}", exc_info=True)
-            yield f"data: {json.dumps({'type': 'error', 'content': str(e)})}\n\n"
+            yield f"data: {json.dumps({'type': 'error', 'content': 'Something went wrong while processing that request. Please try again.'})}\n\n"
 
     return current_app.response_class(
         generate(),
