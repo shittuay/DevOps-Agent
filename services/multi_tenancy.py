@@ -228,6 +228,21 @@ class MultiTenancyService:
         return member
 
     def is_last_owner(self, org_id: int, user_id: int) -> bool:
+        """True if user_id is the organization's only active owner.
+
+        Demoting or removing that member would leave the organization with nobody able to
+        grant owner access, change another owner, or manage SSO.
+        """
+        OrganizationMember = self._get_member_model()
+        member = self.get_membership(org_id, user_id)
+        if not member or member.role != 'owner':
+            return False
+        owners = OrganizationMember.query.filter_by(
+            organization_id=org_id, role='owner', is_active=True).count()
+        return owners <= 1
+
+    def update_member_role(self, org_id: int, user_id: int, new_role: str) -> Optional[Any]:
+        """Update a member's role. Refuses to demote the only owner (returns None)."""
         """True when user_id is the organization's only active owner."""
         member = self.get_membership(org_id, user_id)
         if not member or member.role != 'owner':

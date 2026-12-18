@@ -231,6 +231,8 @@ def update_member_role(org_id, user_id):
         return redirect(url_for('organizations.list_members', org_id=org_id))
 
     if new_role != 'owner' and service.is_last_owner(org_id, user_id):
+        flash('An organization needs at least one owner. Make someone else an owner first.',
+              'error')
         flash(_LAST_OWNER_MESSAGE, 'error')
         flash('An organization needs at least one owner. Make someone else owner first.', 'error')
     if new_role != 'owner' and _is_last_owner(org_id, target_membership):
@@ -265,6 +267,8 @@ def remove_member(org_id, user_id):
         return redirect(url_for('organizations.list_members', org_id=org_id))
 
     if service.is_last_owner(org_id, user_id):
+        flash('An organization needs at least one owner. Make someone else an owner first.',
+              'error')
         flash(_LAST_OWNER_MESSAGE, 'error')
         flash('An organization needs at least one owner. Make someone else owner first.', 'error')
     if _is_last_owner(org_id, target_membership):
