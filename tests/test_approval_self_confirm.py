@@ -220,10 +220,16 @@ def test_approved_run_invalidates_read_cache(people, monkeypatch):
     READ_CACHE.put(uid, 'describe_instances::{}', {'success': True, 'state': 'running'})
     assert READ_CACHE.get(uid, 'describe_instances::{}') is not None
 
+    from src.agent.core import DevOpsAgent
+
     class _Agent:
         tools = {'terminate_ec2_instance': lambda **kw: {'success': True}}
+        config = {}
         _current_user_id = None
         _current_conversation_id = None
+        run_tool_direct = DevOpsAgent.run_tool_direct
+        _invoke_tool_cached = DevOpsAgent._invoke_tool_cached
+        _invalidate_user_read_cache = DevOpsAgent._invalidate_user_read_cache
         def _reset_turn_tool_state(self): pass
         def _set_cloud_user_context(self, uid): pass
         def _clear_cloud_user_context(self): pass

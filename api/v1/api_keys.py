@@ -6,7 +6,27 @@ Provides API key CRUD operations.
 
 from flask import jsonify, request, g
 from api.v1 import api_v1_bp
-from services.api_key_service import require_api_key, api_key_service
+from services.api_key_service import (
+    require_api_key, api_key_service, normalize_allowed_ips, normalize_rate_limit,
+)
+
+# Same scopes Settings > API Keys hands out ('agent' is its default).
+ALLOWED_SCOPES = ['read', 'agent', 'write', 'admin']
+MAX_NAME_LENGTH = 100
+MAX_EXPIRES_DAYS = 365
+
+
+def _bad_request(message):
+    return jsonify({'error': 'Bad request', 'message': message}), 400
+
+
+def _valid_scopes(scopes):
+    return (isinstance(scopes, list) and scopes
+            and all(isinstance(s, str) and s in ALLOWED_SCOPES for s in scopes))
+
+
+def _valid_name(name):
+    return isinstance(name, str) and name.strip() and len(name) <= MAX_NAME_LENGTH
 
 
 @api_v1_bp.route('/api-keys', methods=['GET'])
@@ -49,30 +69,36 @@ def create_api_key():
 
     Note: The plain text key is only returned once upon creation.
     """
-    data = request.get_json() or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _bad_request('Send a JSON object')
 
-    if not data.get('name'):
-        return jsonify({
-            'error': 'Bad request',
-            'message': 'Key name is required'
-        }), 400
+    if not _valid_name(data.get('name')):
+        return _bad_request(f'Key name is required (at most {MAX_NAME_LENGTH} characters)')
 
-    # Validate scopes
-    allowed_scopes = ['read', 'write', 'admin']
     scopes = data.get('scopes', ['read'])
-    if not all(s in allowed_scopes for s in scopes):
-        return jsonify({
-            'error': 'Bad request',
-            'message': f'Invalid scopes. Allowed: {allowed_scopes}'
-        }), 400
+    if not _valid_scopes(scopes):
+        return _bad_request(f'Invalid scopes. Allowed: {ALLOWED_SCOPES}')
+
+    expires_days = data.get('expires_days')
+    if expires_days is not None and (
+            isinstance(expires_days, bool) or not isinstance(expires_days, int)
+            or not 1 <= expires_days <= MAX_EXPIRES_DAYS):
+        return _bad_request(f'expires_days must be a whole number from 1 to {MAX_EXPIRES_DAYS}')
+
+    try:
+        allowed_ips = normalize_allowed_ips(data.get('allowed_ips'))
+        rate_limit = normalize_rate_limit(data.get('rate_limit', 1000))
+    except ValueError as e:
+        return _bad_request(str(e))
 
     api_key, plain_key = api_key_service.create_key(
         user_id=g.api_user.id,
-        name=data['name'],
+        name=data['name'].strip(),
         scopes=scopes,
-        expires_days=data.get('expires_days'),
-        allowed_ips=data.get('allowed_ips'),
-        rate_limit=data.get('rate_limit', 1000)
+        expires_days=expires_days,
+        allowed_ips=allowed_ips,
+        rate_limit=rate_limit
     )
 
     return jsonify({
@@ -135,25 +161,31 @@ def update_api_key(key_id):
             'message': 'API key not found'
         }), 404
 
-    data = request.get_json() or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _bad_request('Send a JSON object')
 
+    if 'name' in data and not _valid_name(data['name']):
+        return _bad_request(f'Key name must be 1 to {MAX_NAME_LENGTH} characters')
+    if 'scopes' in data and not _valid_scopes(data['scopes']):
+        return _bad_request(f'Invalid scopes. Allowed: {ALLOWED_SCOPES}')
+    try:
+        allowed_ips = (normalize_allowed_ips(data['allowed_ips'])
+                       if 'allowed_ips' in data else None)
+        rate_limit = (normalize_rate_limit(data['rate_limit'])
+                      if 'rate_limit' in data else None)
+    except ValueError as e:
+        return _bad_request(str(e))
+
+    # Validate everything before changing anything.
     if 'name' in data:
-        api_key.name = data['name']
-
+        api_key.name = data['name'].strip()
     if 'scopes' in data:
-        allowed_scopes = ['read', 'write', 'admin']
-        if not all(s in allowed_scopes for s in data['scopes']):
-            return jsonify({
-                'error': 'Bad request',
-                'message': f'Invalid scopes. Allowed: {allowed_scopes}'
-            }), 400
         api_key.scopes = data['scopes']
-
-    if 'allowed_ips' in data:
-        api_key.allowed_ips = data['allowed_ips']
-
-    if 'rate_limit' in data:
-        api_key.rate_limit = data['rate_limit']
+    if allowed_ips is not None:
+        api_key.allowed_ips = allowed_ips
+    if rate_limit is not None:
+        api_key.rate_limit = rate_limit
 
     db.session.commit()
 

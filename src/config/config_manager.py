@@ -141,7 +141,7 @@ class ConfigManager:
                 'log_level': 'INFO'
             },
             'claude': {
-                'model': 'claude-sonnet-4-20250514',
+                'model': 'claude-sonnet-5-5',
                 'max_tokens': 4096,
                 'temperature': 0.7
             },
@@ -256,7 +256,7 @@ class ConfigManager:
     @property
     def claude_model(self) -> str:
         """Get Claude model name."""
-        return self.get('claude.model', 'claude-sonnet-4-20250514')
+        return self.get('claude.model', 'claude-sonnet-5-5')
 
     @property
     def claude_max_tokens(self) -> int:

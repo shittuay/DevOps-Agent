@@ -270,6 +270,7 @@ def sync_aws_resources(user_id: int) -> Dict:
     except ClientError as e:
         result['errors'].append(f'AWS API error: {str(e)}')
     except Exception as e:
+        db.session.rollback()
         result['errors'].append(f'Unexpected error: {str(e)}')
 
     return result
@@ -374,6 +375,9 @@ def sync_aws_ec2_instances(user_id: int) -> int:
         return count
 
     except Exception as e:
+        # A failed commit leaves the session unusable; without this every later
+        # sync step and the cost recommendations fail too.
+        db.session.rollback()
         print(f"Error syncing EC2 instances: {e}")
         return 0
 
@@ -431,6 +435,9 @@ def sync_aws_rds_instances(user_id: int) -> int:
         return count
 
     except Exception as e:
+        # A failed commit leaves the session unusable; without this every later
+        # sync step and the cost recommendations fail too.
+        db.session.rollback()
         print(f"Error syncing RDS instances: {e}")
         return 0
 
@@ -517,6 +524,9 @@ def sync_aws_s3_buckets(user_id: int) -> int:
         return count
 
     except Exception as e:
+        # A failed commit leaves the session unusable; without this every later
+        # sync step and the cost recommendations fail too.
+        db.session.rollback()
         print(f"Error syncing S3 buckets: {e}")
         return 0
 
@@ -596,6 +606,9 @@ def sync_aws_lambda_functions(user_id: int) -> int:
         return count
 
     except Exception as e:
+        # A failed commit leaves the session unusable; without this every later
+        # sync step and the cost recommendations fail too.
+        db.session.rollback()
         print(f"Error syncing Lambda functions: {e}")
         return 0
 
@@ -659,6 +672,9 @@ def sync_aws_dynamodb_tables(user_id: int) -> int:
         return count
 
     except Exception as e:
+        # A failed commit leaves the session unusable; without this every later
+        # sync step and the cost recommendations fail too.
+        db.session.rollback()
         print(f"Error syncing DynamoDB tables: {e}")
         return 0
 
@@ -719,6 +735,9 @@ def sync_aws_load_balancers(user_id: int) -> int:
         return count
 
     except Exception as e:
+        # A failed commit leaves the session unusable; without this every later
+        # sync step and the cost recommendations fail too.
+        db.session.rollback()
         print(f"Error syncing Load Balancers: {e}")
         return 0
 
@@ -788,6 +807,9 @@ def sync_aws_ecs_services(user_id: int) -> int:
         return count
 
     except Exception as e:
+        # A failed commit leaves the session unusable; without this every later
+        # sync step and the cost recommendations fail too.
+        db.session.rollback()
         print(f"Error syncing ECS services: {e}")
         return 0
 
@@ -842,6 +864,9 @@ def sync_aws_api_gateways(user_id: int) -> int:
         return count
 
     except Exception as e:
+        # A failed commit leaves the session unusable; without this every later
+        # sync step and the cost recommendations fail too.
+        db.session.rollback()
         print(f"Error syncing API Gateways: {e}")
         return 0
 
@@ -900,6 +925,9 @@ def sync_aws_sns_topics(user_id: int) -> int:
         return count
 
     except Exception as e:
+        # A failed commit leaves the session unusable; without this every later
+        # sync step and the cost recommendations fail too.
+        db.session.rollback()
         print(f"Error syncing SNS topics: {e}")
         return 0
 
@@ -954,6 +982,9 @@ def sync_aws_cloudwatch_alarms(user_id: int) -> int:
         return count
 
     except Exception as e:
+        # A failed commit leaves the session unusable; without this every later
+        # sync step and the cost recommendations fail too.
+        db.session.rollback()
         print(f"Error syncing CloudWatch alarms: {e}")
         return 0
 
@@ -1014,6 +1045,9 @@ def sync_aws_sqs_queues(user_id: int) -> int:
         return count
 
     except Exception as e:
+        # A failed commit leaves the session unusable; without this every later
+        # sync step and the cost recommendations fail too.
+        db.session.rollback()
         print(f"Error syncing SQS queues: {e}")
         return 0
 
@@ -1069,6 +1103,9 @@ def sync_aws_elasticache_clusters(user_id: int) -> int:
         return count
 
     except Exception as e:
+        # A failed commit leaves the session unusable; without this every later
+        # sync step and the cost recommendations fail too.
+        db.session.rollback()
         print(f"Error syncing ElastiCache clusters: {e}")
         return 0
 
@@ -1123,6 +1160,9 @@ def sync_aws_cloudfront_distributions(user_id: int) -> int:
         return count
 
     except Exception as e:
+        # A failed commit leaves the session unusable; without this every later
+        # sync step and the cost recommendations fail too.
+        db.session.rollback()
         print(f"Error syncing CloudFront distributions: {e}")
         return 0
 
@@ -1197,6 +1237,9 @@ def sync_aws_ebs_volumes(user_id: int) -> int:
         return count
 
     except Exception as e:
+        # A failed commit leaves the session unusable; without this every later
+        # sync step and the cost recommendations fail too.
+        db.session.rollback()
         print(f"Error syncing EBS volumes: {e}")
         return 0
 
@@ -1252,6 +1295,9 @@ def sync_aws_elastic_ips(user_id: int) -> int:
         return count
 
     except Exception as e:
+        # A failed commit leaves the session unusable; without this every later
+        # sync step and the cost recommendations fail too.
+        db.session.rollback()
         print(f"Error syncing Elastic IPs: {e}")
         return 0
 
