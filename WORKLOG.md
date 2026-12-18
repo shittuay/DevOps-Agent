@@ -5,7 +5,7 @@
 
 ## Current State
 - **Last Session:** 2026-12-17: committed, merged (#378) and deployed the 2026-10-17 direct-tool-execution work; checked the npm package; tested the claude.ai connector after deploy.
-- **Deploy Status:** Home PC is running `dd641ac` (#378), deployed 2026-12-17 22:18 UTC. Production runs on the home PC (WSL + Cloudflare Tunnel) since 2026-12-08; EC2 is stopped on purpose. Deploys: merge to main, wait for CI on the merge commit, then the 5-minute update timer (or `/usr/local/sbin/devops-agent-update`) pulls it.
+- **Deploy Status:** #378 deployed to the home PC as `dd641ac` on 2026-12-17 22:18 UTC; #346 and #347 were merged after it and deploy the same way (check `/var/log/devops-agent-update.log` for what is live). Production runs on the home PC (WSL + Cloudflare Tunnel) since 2026-12-08; EC2 is stopped on purpose. Deploys: merge to main, wait for CI on the merge commit, then the 5-minute update timer (or `/usr/local/sbin/devops-agent-update`) pulls it.
 - **Branch:** main (up to date with origin)
 - **Uncommitted Work:** None (only this WORKLOG.md update)
 
