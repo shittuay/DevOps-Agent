@@ -11,6 +11,8 @@
 """
 import pytest
 
+from src.agent.core import DevOpsAgent
+
 
 def _make_user(email, role='user'):
     from models import User, db
@@ -28,7 +30,12 @@ class _Req:
 
 
 class _FakeAgent:
-    """Stands in for app.agent inside approval_service._execute_tool."""
+    """Stands in for app.agent; runs the real DevOpsAgent.run_tool_direct."""
+
+    config = {'tool_cache.enabled': False}
+    run_tool_direct = DevOpsAgent.run_tool_direct
+    _invoke_tool_cached = DevOpsAgent._invoke_tool_cached
+    _invalidate_user_read_cache = DevOpsAgent._invalidate_user_read_cache
 
     def __init__(self, names):
         self.calls = []

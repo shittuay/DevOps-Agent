@@ -477,6 +477,13 @@ path to disclose a live cloud secret and doesn't need this.
 (`CURRICULUM_MODEL`/`KIMI_MODEL`) is unavailable. Provider errors go through
 `_friendly_ai_error()`; never echo `str(e)` to the page. Hardcoded `moonshot-v1-*` ids that Moonshot
 had retired broke both features until 2026-10-13 (see CLAUDE_RUNBOOK.md).
+The Coach stream goes through `_sse_with_keepalive()`, which sends an SSE comment at once and
+every `COACH_KEEPALIVE_SECONDS` (15). kimi-k3's reasoning is not forwarded, so without it nothing
+was written until the first answer token, and a think over ~100s ended in a Cloudflare 524
+(2026-12-16). Quiz generation uses `_json_after_keepalive()`: spaces every 15s, then the JSON
+(leading whitespace is valid JSON). Its 200 is committed before the model answers, so errors are
+`{'error': ...}` in a 200 body; the page checks `data.error`. The model call runs on a thread with
+no request context; the cache and `_save_pending_quiz` run afterwards on the request thread.
 
 ## Safety System (`src/agent/safety.py`)
 
@@ -585,6 +592,15 @@ creating counterpart isn't" asymmetry as `create_route53_record`/`github_create_
 shape as `create_route53_record`: its `private` parameter defaults to `False`, so a repo created
 without the caller explicitly passing `private=True` is published to GitHub with no confirmation,
 while its `github_delete_repo` sibling was already correctly high-risk via the `delete_` prefix.
+
+**Dangerous commands are refused inside `execute_command` (2026-10-17).** `command_tools`
+holds a built-in blocklist (`rm -rf /`, `drop database`, `delete all`, `mkfs`, `dd if=`, ...);
+config's `safety.dangerous_commands` adds to it via `configure_dangerous_commands()` (called in
+`DevOpsAgent.__init__`) and can never remove a built-in entry. Matching is case- and
+whitespace-insensitive and also checks the shell-split form, so quoting can't hide a match. A
+match is refused before the dry-run check and even after approval, on every path (chat,
+approvals, MCP, both APIs, `execute_script`). Before this the config list did nothing: only the
+dead `SafetyValidator.validate_command` read it. Guard: `tests/test_dangerous_commands.py`.
 
 **Action-aware risk classification:**
 - `manage_ec2_instance` — risk level depends on the `action` parameter:
@@ -1284,17 +1300,21 @@ Deferred (decisions recorded in the doc): Terraform generation, a `retry_queue`
 subsystem, SG-rule / tag update verification, surfacing `destructive-audit-alert`
 rows in a report (the `check-errors.yml` workflow meant for it was removed with EC2).
 
-**Partly fixed; flagged by the 2026-09-07 scheduled audit: four tool-execution paths bypass
-`DevOpsAgent._invoke_tool`.** `services/approval_service.py`'s `_execute_tool()` (approve-and-run
-for a deferred risky call) now calls `_record_tool_call`, `_verify_and_annotate` and
-`_audit_infrastructure_change` itself, so an approved terminate is verified and audited — but it
-still calls `agent.tools[name]` directly and so **never invalidates `READ_CACHE`**: a stale
-pre-approval read can be served for up to 60s afterward. Since 2026-10-14 the two
-direct APIs' **risky** calls run through the approval service and get all of it; their low-risk
-calls, and an approver's medium-risk call, still run the handler directly. `routes/mcp.py`'s
-`_handle_tools_call()` (MCP connector) still has **none** of it: no read-back verification, no `change_details.audit_trail` row, no cache
-invalidation. Routing all four through `_invoke_tool` + verify + audit is the structural fix. See
-CLAUDE_RUNBOOK.md's 2026-09-07 entry (re-checked 2026-10-14).
+**One path for tools run outside the chat loop (fixed 2026-10-17): `DevOpsAgent.run_tool_direct`.**
+The approve-and-run path (`approval_service._execute_tool`), the MCP connector
+(`routes/mcp._handle_tools_call`), `/api-gateway/v1/execute` and `/api/v1/tools/execute` each used
+to call the handler themselves, and each skipped a different part: MCP and the APIs' low-risk calls
+had no audit row (so no `resource.*` webhooks), no read-back check and no cache invalidation, and the
+approval path never cleared `READ_CACHE` (flagged by the 2026-09-07 audit). `run_tool_direct(user_id,
+name, args, conversation_id=, handler=)` resets the per-turn trackers, sets every provider's user
+context, runs the handler through `_invoke_tool_cached`, then records, verifies and audits in the
+chat loop's order, and clears everything in a `finally`. A handler that raises is recorded, the
+user's cache is dropped, and the exception propagates so each caller keeps its own error response.
+Approval gating stays with the caller. It does **not** file AWS permission requests (that is
+`_invoke_tool`, chat only). `tests/test_direct_tool_execution.py` fails if `x['handler'](...)` or
+`x.tools[name](...)` appears anywhere in `src/`, `services/`, `routes/`, `api/`, `app.py` or `main.py`
+outside `core.py`. Test stand-in agents must bind the real `run_tool_direct`/`_invoke_tool_cached`/
+`_invalidate_user_read_cache` (see `tests/test_approval_consistency.py`'s `_FakeAgent`).
 
 ## Historical Fixes & Gotchas
 
@@ -2237,9 +2257,8 @@ months a 30-day window spans and returns `source: 'cost_explorer'`; the DB fallb
 
 Step 6 done: alerts that were promised now go out.
 - **Outgoing webhooks** (`services/api_gateway.dispatch_webhook_event`): `resource.created` /
-  `resource.deleted` are sent from `DevOpsAgent._audit_infrastructure_change` (so from chat and
-  approved requests; direct `/execute`, `/api/v1/tools/execute` and MCP calls without an approval
-  step write no change row and send nothing yet), and `cost.threshold` from budget alerts. Only
+  `resource.deleted` are sent from `DevOpsAgent._audit_infrastructure_change` (chat, approved
+  requests, MCP and both direct-execution APIs, via `run_tool_direct` since 2026-10-17), and `cost.threshold` from budget alerts. Only
   `DELIVERED_EVENTS` are offered; resource.updated / alert.triggered / deployment.* were offered
   and never sent. Delivery runs on a daemon thread with its own app context; one SSRF-blocked
   endpoint no longer stops delivery to the rest; the body is the exact signed bytes
@@ -2364,7 +2383,28 @@ after five failures still does. Duplicates left by three parallel reviews mergin
 were removed (`AI_ENDPOINTS`, `query_bigquery` in `safety.py`). Guard:
 `tests/test_review_2026_11_18.py`.
 
+Still open: sandbox mode is ignored on `api/v1` and `/v1/agent`.
+2026-11-28 (owner request) **signup no longer reveals which emails have accounts.** A valid form
+always shows the same "Check your email" page (`_render_check_email`). A new account is created
+but **not signed in**; the verification link finishes setup and the user signs in (the link never
+signs anyone in, or an account pre-registered under someone else's email could be handed to
+them). For a taken address the owner gets `send_existing_account_notice` (at most hourly,
+`User.signup_notice_sent_at`) and a bcrypt hash runs so timing matches. The username is checked
+first and a taken one is still reported (usernames are public). A plan picked before signup
+(`signup_tier_intent` in the session) opens Billing after the first sign-in. Guard:
+`tests/test_signup_no_enumeration.py`. Same day: **`POST /api/push/devices` accepts only the
+iPhone app** (`is_ios_app()`, else 403 `app_only`) and logs every token that moves between
+accounts. The app marker is the user agent and can be faked; App Attest is the full fix (not
+done). Guard: `tests/test_push_notifications.py`.
+2026-11-28 scheduled review: an organization's only owner can no longer demote or remove
+themselves (`MultiTenancyService.is_last_owner`, checked in the service and both member routes);
+make someone else owner first. Guard: `tests/test_org_last_owner.py`. Noted, not changed:
+`.env.example`'s `POSTGRES_USER`/`POSTGRES_DB` (`de`, edited on main 2026-11-25) no longer match
+its own `DATABASE_URL` (`devops`/`devops_agent`), and `Organization.owner_id` is not updated when
+ownership moves.
 Still open: sandbox mode is ignored on `api/v1` and `/v1/agent`; `POST /api/push/devices` moves a
+known APNs token to any signed-in account; signup says "Email already registered". (An org's only
+owner demoting or removing themselves was fixed 2026-11-29.)
 known APNs token to any signed-in account; signup says "Email already registered". (The only
 owner demoting or removing themselves was fixed 2026-12-01.)
 2026-12-01 scheduled review: **an organization always keeps an owner.** The only active owner can
@@ -2457,6 +2497,22 @@ check your account" when it was only queued behind others (`run_queued_at` set,
 "waiting to start"). `alert_stuck_runs` and `_notify_finished` share `_notify_users()` (in-app
 rows committed together, then a push per recipient) instead of two copies of that block.
 
+2026-12-17 scheduled review: **the Coach stops paying for an answer nobody will read.** The
+2026-12-16 keep-alive (`_sse_with_keepalive`) runs the model stream on a worker thread; when the
+learner closed the page, the response generator was closed but the thread kept reading the stream to
+the end (up to `COACH_MAX_TOKENS` of Moonshot output per abandoned question). The wrapper now sets a
+stop flag when it is closed, the worker breaks and closes the events generator, and `generate()`
+closes the provider stream in a `finally`. **Any new keep-alive wrapper that runs work on a thread
+must stop that work when the client goes away.** Also: `/api/quiz/submit` refuses answers that
+aren't a list of ints (a dict 500'd; booleans were scored), and the curriculum routes coerce
+`module_id`/`phase_id`/`question` to strings (a number 500'd). `api_ai_guide` uses `_get_module_ctx`
+instead of its own copy of the lookup. Guard: `tests/test_review_2026_12_17.py`. Noted, not
+changed: `/api/quiz/generate` sends each question's `correct` index to the browser (the page uses
+it for instant feedback), so the "server-side questions prevent score manipulation" comment on
+submit only stops edited questions, not a learner reading the answers; passing only marks the
+module complete. `_quiz_cache` is per-process and unbounded by module count (fine: the curriculum
+is fixed).
+
 2026-12-16 scheduled review: **Drift works for ordinary accounts.** Capture from AWS, Run
 Drift Scan, add/remove baseline and Terraform import (`routes/drift.py`) were `@approver_required`,
 the *platform* role only a platform admin can grant, so every customer got "Approver access
@@ -2548,6 +2604,11 @@ non-numeric deltas (one used to 500 the whole summary). It also sends the transc
 Anthropic, so it is now in `AI_ENDPOINTS` and the app's consent screen. Guard:
 `tests/test_learning_summary_hardening.py`.
 
+2026-11-29 scheduled review: **an organization always keeps an owner.** Its only owner could
+demote or remove themselves, leaving a team nobody could hand ownership to.
+`MultiTenancyService.is_last_owner()` is checked by `update_member_role()` / `remove_member()`
+(service and routes); name another owner first. `core.py`'s Kimi rate-limit retry now goes
+through `kimi_create_with_fallback` too. Guard: `tests/test_review_2026_11_29.py`.
 2026-12-02 scheduled review: **the API-gateway pages' buttons work.** `/api-gateway/webhooks/<id>/test`,
 `/toggle`, `/delete` and `/api-gateway/keys/<id>/revoke` are called with `fetch()` by the Webhooks, API
 Keys, dashboard and Settings pages, but only ever redirected to HTML, so Test failed inside
@@ -2683,8 +2744,8 @@ all three model paths, and the MCP connector) files an `ApprovalRequest`. Then:
   `tests/test_approval_background_run.py`.
 
 Still open: the CLI (no
-signed-in user) runs risky tools unconfirmed; an approver's medium-risk call through either API
-runs directly without verification/audit (it skips the approval service).
+signed-in user) runs risky tools unconfirmed. An approver's medium-risk call through either API
+skips the approval service but is verified and audited through `run_tool_direct` (2026-10-17).
 
 ### AWS permission requests (2026-10-15)
 
@@ -2795,7 +2856,7 @@ the app** (free companion to the paid web tool, guideline 3.1.3(f)). Step 1, the
   `tests/test_ios_app_mode.py`.
 - **Push notifications** (`services/push_service.py`, `routes/push.py`, model `PushDevice`):
   the app registers its APNs token with `POST /api/push/devices` (`DELETE` on sign-out; a token
-  moves to whoever signed in last). Filing an `ApprovalRequest` pushes to the requester
+  moves to whoever signed in last, and only requests from the app are accepted). Filing an `ApprovalRequest` pushes to the requester
   (self-confirm) or the eligible approvers, from `approval_service._notify_*`. The notification
   carries the tool name and risk level only, never arguments (it goes through Apple and shows
   on the lock screen); `approval_id` and `link` ride along for the app, category

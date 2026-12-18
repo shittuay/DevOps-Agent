@@ -26,12 +26,35 @@ path to a handler. Phases 4–7 are additive capability the spine unlocks.
 | Phase | Scope | Status |
 |---|---|---|
 | 1 | Tool capability metadata | **shipped** |
-| 2 | Command classifier | planned |
-| 3 | Unified tool executor (choke point) | planned |
-| 4 | Policy-as-YAML + environment identity | planned |
-| 5 | Rollback stack | planned |
-| 6 | Stateful MockWorld + behavioural CI | planned |
-| 7 | Evidence-graph RCA | planned (optional) |
+| 2 | Command classifier | **dropped** (2026-10-17) |
+| 3 | Unified tool executor (choke point) | **shipped, smaller** (2026-10-17) |
+| 4 | Policy-as-YAML + environment identity | deferred |
+| 5 | Rollback stack | deferred |
+| 6 | Stateful MockWorld + behavioural CI | deferred (a few scenario tests at most) |
+| 7 | Evidence-graph RCA | **dropped** (2026-10-17) |
+
+### 2026-10-17 review
+
+The plan was re-checked against the code six weeks after it was written:
+
+- **P2 dropped.** The regex command validator it would replace
+  (`SafetyValidator.validate_command`) had no callers, and was deleted with its pattern lists
+  and the equally unused `validate_resource_operation`. `execute_command` already runs without
+  a shell (`shlex.split`) against a binary allowlist, so pipeline tricks like `curl … | sh`
+  can't run, and every shell tool already needs approval. Config's
+  `safety.dangerous_commands` was only read by that dead validator, so it had never enforced
+  anything; `execute_command` now refuses a match itself (see CLAUDE.md's Safety System).
+- **P3 shipped as one helper, not a new executor class.** Approval rules were already unified
+  on 2026-10-14 (`approval_service.needs_approval`/`gate_api_call`). The remaining gap was
+  instrumentation: MCP and the direct APIs called handlers themselves. They now all go through
+  `DevOpsAgent.run_tool_direct` (see CLAUDE.md's Execution Integrity section);
+  `tests/test_direct_tool_execution.py` pins it. The chat loop keeps its own sites.
+- **P4 deferred.** The approver gap it cited was closed 2026-10-14 (approvers' high-risk calls
+  need their own confirmation). Environment labels wait for teams with several accounts.
+- **P5 deferred.** No user has asked for undo, and many cloud deletes can't be undone.
+- **P6 deferred.** The suite is ~1,400 tests now; add end-to-end scenario tests one at a time
+  rather than building a mock world.
+- **P7 dropped.** Its target, `services/root_cause_analyzer.py`, was removed 2026-10-13.
 
 ## Phase 1 — shipped
 

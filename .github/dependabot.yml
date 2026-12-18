@@ -1,0 +1,21 @@
+version: 2
+updates:
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    # 0 turns off routine version-update PRs, so this file changes nothing except that
+    # security-update PRs (which are what has been opening the "pip group" bumps) honour
+    # the ignore list below.
+    open-pull-requests-limit: 0
+    ignore:
+      # The production venv (home PC, Ubuntu 22.04) runs Python 3.10.12. These releases
+      # require Python >=3.11: ci.yml's "Installs on Server Python" job rejects them, and
+      # they would fail the deploy's pip install. Remove both entries, and raise that
+      # job's python-version, once the server moves to Python 3.11+.
+      # Restored 2026-12-17: 422bc7c removed them for a 3.11 move that was then reverted
+      # (d247fce), and Dependabot reopened the bump as #337.
+      - dependency-name: "Pillow"
+        versions: [">=13"]
+      - dependency-name: "dnspython"
+        versions: [">=2.9"]
