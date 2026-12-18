@@ -107,15 +107,18 @@ def test_v1_agent_errors_do_not_echo_exception_text(app, api_user):
 
 
 def test_api_v1_sandbox_does_not_need_learning_mode(app):
-    from api.v1.conversations import _learning_and_sandbox_context
+    # api/v1 uses the shared services.agent_preferences (same rules as the web chat).
+    from services.agent_preferences import agent_preferences
+    import inspect
+    from api.v1 import conversations
+    assert inspect.getsource(conversations).count('agent_preferences(prefs)') == 2
+    prefs = lambda **kw: SimpleNamespace(get_context_for_prompt=lambda: 'base', **kw)
     with app.app_context():
-        ctx, active = _learning_and_sandbox_context(
-            SimpleNamespace(sandbox_mode=True, learning_mode=False), None)
+        ctx, active = agent_preferences(prefs(sandbox_mode=True, learning_mode=False))
         assert active is True and 'SANDBOX MODE' in ctx
-        ctx, active = _learning_and_sandbox_context(
-            SimpleNamespace(sandbox_mode=False, learning_mode=True), 'base')
+        ctx, active = agent_preferences(prefs(sandbox_mode=False, learning_mode=True))
         assert active is False and ctx.startswith('base')
-        assert _learning_and_sandbox_context(None, 'x') == ('x', False)
+        assert agent_preferences(None) == (None, False)
 
 
 def test_api_v1_does_not_echo_exception_text():

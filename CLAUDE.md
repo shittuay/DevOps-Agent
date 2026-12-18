@@ -2585,10 +2585,9 @@ which doesn't exist (the column is `timestamp`), so every call failed; they also
 an `api-...` id with no `Conversation` row (a foreign key on Postgres) and allowed ids longer than the
 50-character column. Both now use `routes/api_gateway._api_conversation()` (creates the row, max 46
 characters before the `api-` prefix, refuses an id another user owns) and `_api_history()`. They
-also passed no `sandbox_mode`, so a user in Sandbox ran real tools through an API key; now
-`_api_sandbox_context(prefs)` passes it plus `SANDBOX_MODE_ADDENDUM`. `/api/v1` conversations only
-honoured sandbox with Learning on; `_learning_and_sandbox_context()` treats them separately, as the
-web chat does. None of these routes echo exception text any more. `tasks/maintenance_tasks.py` had
+also passed no `sandbox_mode`, so a user in Sandbox ran real tools through an API key. Sandbox
+(and Learning) now come from the shared `services.agent_preferences.agent_preferences(prefs)` on
+these routes and `/api/v1`, the same rules as the web chat. None of these routes echo exception text any more. `tasks/maintenance_tasks.py` had
 the same `created_at` mistake, and `GET /api-gateway/v1/conversations` filtered on a nonexistent
 `Conversation.conversation_id` (it is `id`). API conversations now also appear in the web chat's
 conversation list, titled "API conversation". This closes "sandbox mode is ignored on `api/v1` and `/v1/agent`"

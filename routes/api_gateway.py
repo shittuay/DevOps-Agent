@@ -626,18 +626,6 @@ def _api_history(user_id, conversation_id, limit=20):
     return [{'role': r.role, 'content': r.content} for r in reversed(rows)]
 
 
-def _api_sandbox_context(prefs):
-    """(prompt text, active) for a user's Sandbox Mode on the developer API.
-
-    Sandbox promises nothing touches real infrastructure, so it must apply here
-    exactly as on the web chat; without it an API call ran real tools.
-    """
-    if not (prefs and prefs.sandbox_mode):
-        return None, False
-    from app import SANDBOX_MODE_ADDENDUM
-    return SANDBOX_MODE_ADDENDUM, True
-
-
 @api_gateway_bp.route('/v1/agent/stream', methods=['POST'])
 @api_key_required('agent')
 def api_agent_stream():
@@ -727,7 +715,6 @@ def api_agent_stream():
     prefs = UserPreferences.query.filter_by(user_id=user_id).first()
     prefs_provider = getattr(prefs, 'preferred_model_provider', None) if prefs else None
     model_config = resolve_model_with_preference(tier_name, prefs_provider)
-    sandbox_context, sandbox_active = _api_sandbox_context(prefs)
     from services.agent_preferences import agent_preferences
     preferences_context, sandbox_active = agent_preferences(prefs)
 
@@ -740,7 +727,6 @@ def api_agent_stream():
                 user_message=message,
                 conversation_history=history,
                 user_id=user_id,
-                user_preferences_context=sandbox_context,
                 provider=model_config.provider if model_config.provider == 'kimi' else None,
                 model_override=model_config.model,
                 user_preferences_context=preferences_context,
@@ -894,7 +880,6 @@ def api_agent():
 
     model_config = resolve_model_with_preference(tier_name, prefs_provider)
     provider = model_config.provider
-    sandbox_context, sandbox_active = _api_sandbox_context(prefs)
     from services.agent_preferences import agent_preferences
     preferences_context, sandbox_active = agent_preferences(prefs)
 
@@ -903,7 +888,6 @@ def api_agent():
             user_message=message,
             conversation_history=history,
             user_id=user_id,
-            user_preferences_context=sandbox_context,
             provider=provider if provider == 'kimi' else None,
             model_override=model_config.model,
             user_preferences_context=preferences_context,

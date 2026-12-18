@@ -76,21 +76,6 @@ def _get_conversation_history(user_id, conversation_id):
 
 
 
-def _learning_and_sandbox_context(prefs, preferences_context):
-    """Add the Learning and Sandbox prompt text; sandbox does not depend on learning mode.
-
-    Sandbox must simulate every tool whenever the user turned it on, as on the web chat.
-    """
-    if not prefs:
-        return preferences_context, False
-    from app import LEARNING_MODE_CONTEXT, SANDBOX_MODE_ADDENDUM
-    if prefs.learning_mode:
-        preferences_context = (preferences_context or '') + '\n\n' + LEARNING_MODE_CONTEXT
-    sandbox_active = bool(prefs.sandbox_mode)
-    if sandbox_active:
-        preferences_context = (preferences_context or '') + '\n' + SANDBOX_MODE_ADDENDUM
-    return preferences_context, sandbox_active
-
 def _process_message(agent, message, conversation_history, preferences_context, user_id, model_config, trial_context=None, sandbox_mode=False):
     """Process a message through the appropriate AI provider with failover."""
     from services.chat_service import process_free_tier_chat, is_anthropic_error
@@ -361,8 +346,6 @@ def send_message(conversation_id):
     db.session.add(user_message)
     db.session.commit()
 
-    preferences_context = prefs.get_context_for_prompt() if prefs else None
-    preferences_context, sandbox_active = _learning_and_sandbox_context(prefs, preferences_context)
     from services.agent_preferences import agent_preferences
     preferences_context, sandbox_active = agent_preferences(prefs)
 
@@ -572,8 +555,6 @@ def api_v1_chat_stream():
     db.session.add(user_msg)
 
     # Preferences
-    preferences_context = prefs.get_context_for_prompt() if prefs else None
-    preferences_context, sandbox_active = _learning_and_sandbox_context(prefs, preferences_context)
     from services.agent_preferences import agent_preferences
     preferences_context, sandbox_active = agent_preferences(prefs)
 
