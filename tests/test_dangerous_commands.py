@@ -61,7 +61,9 @@ def test_config_cannot_remove_builtins():
 
 
 def test_ordinary_commands_still_run():
-    with patch.object(command_tools.subprocess, 'run') as run:
+    # Don't depend on kubectl being installed where the tests run.
+    with patch.object(command_tools.subprocess, 'run') as run, \
+            patch.object(command_tools.shutil, 'which', return_value='/usr/bin/kubectl'):
         run.return_value.returncode = 0
         run.return_value.stdout = 'ok'
         run.return_value.stderr = ''
