@@ -234,7 +234,9 @@ def login():
             return render_template(_LOGIN_TEMPLATE, error='Invalid email/username or password')
 
         from services import sso_service
-        if sso_service.sso_login_required(user):
+        # Only a correct password learns that the account uses SSO; shown to anyone, it
+        # confirms the account exists to someone guessing addresses.
+        if password_matches and sso_service.sso_login_required(user):
             security_logger.info(f"Password login blocked (SSO enforced) for {user.email}")
             return render_template(_LOGIN_TEMPLATE,
                 error='Your organization requires single sign-on. Please use "Sign in with SSO".')
