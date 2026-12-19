@@ -2612,6 +2612,17 @@ demoting or removing the only active owner. The Kimi rate-limit retry in `core.p
 Smell noted, not changed: `api/v1/conversations.py` hardcodes "Starter plan ($29/month) for 500
 credits" in two trial prompts instead of reading `TIER_DEFINITIONS`.
 
+2026-12-19 scheduled review: **the MCP connector fails closed when its safety check breaks.**
+`routes/mcp._handle_tools_call` caught any exception from `SafetyValidator` and ran the tool
+anyway ("deliberate fail-open, matches /v1/execute"), with no risk check and no approval, though
+`/api-gateway/v1/execute` has refused with 503 since 2026-10-14. It now returns an MCP error and
+runs nothing. Guard: `tests/test_review_2026_12_19.py`. Also reviewed (no change): #378's
+`run_tool_direct` and the four callers moved onto it. Noted, not changed: `/api/v1/tools/execute`
+doesn't check that `params` is an object (a string 500s in the validator, nothing runs) and returns
+`str(e)` on a tool error; `/api-gateway/v1/execute` rebuilds the full AWS/K8s/Azure/GCP tool map
+(four `get_tools()` calls) on every request; `execute_command`'s new blocklist lists `rm`, which
+the binary allow-list already refuses, and blocks harmless text such as `grep "dd if=" log`.
+
 ### Known gaps found by the 2026-10-14 docs audit (not yet fixed)
 
 - **`docker-compose.yml`'s `app` service has `build: .` but there is no Dockerfile.**
@@ -2859,8 +2870,8 @@ the app** (free companion to the paid web tool, guideline 3.1.3(f)). Step 1, the
   before the server was upgraded, so every deploy failed again until they were pinned back to
   12.3.0 / 2.8.0 and the check returned to 3.10 (2026-11-27). **Raise those pins and the check's
   `python-version` only in a PR merged after the home PC's venv has been rebuilt on 3.11.**
-  Dependabot has no ignore file any more, so it will propose them again: leave those PRs closed
-  until then; the 3.10 check shows them red. (The EC2-only `server-python.yml` upgrade workflow
+  `.github/dependabot.yml` (restored 2026-12-17) ignores Pillow >=13 and dnspython >=2.9; remove
+  those entries in the same PR that moves the server and the check to 3.11. (The EC2-only `server-python.yml` upgrade workflow
   was removed on 2026-12-11; on the PC, build a new venv by hand.)
 
 Step 2 (2026-11-01): the app itself lives in **`mobile/`** (Capacitor 8.5.3, plugins pinned
