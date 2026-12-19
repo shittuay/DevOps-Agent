@@ -820,11 +820,17 @@ def _handle_tools_call(req_id: Any, params: Dict, user_id: int) -> Dict:
                 })
             logger.warning(f"MCP executing high-risk tool '{tool_name}' for user {user_id}")
     except Exception as e:
-        # Deliberate fail-open (matches /v1/execute and the Haiku guardrail
-        # screen), but a silent failure here means a broken validator would
-        # disable safety gating for every high-risk tool call indefinitely
-        # with zero operational visibility — log it.
-        logger.error(f"MCP safety validator raised for tool '{tool_name}', executing without a safety gate: {e}")
+        # Fail closed, like /api-gateway/v1/execute: a validator that raises
+        # (a bug, or arguments it can't read) must not let a risky call run
+        # with no risk check and no approval.
+        logger.error(f"MCP safety validator raised for tool '{tool_name}', refusing to run it: {e}")
+        return _ok(req_id, {
+            "content": [{"type": "text", "text": json.dumps({
+                "success": False,
+                "error": "Not run: the safety check failed, so this tool was not run. Try again later.",
+            })}],
+            "isError": True,
+        })
 
     # run_tool_direct sets every provider's user context and records, verifies
     # and audits the call (and clears the read cache) like the chat loop.
