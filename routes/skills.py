@@ -21,44 +21,34 @@ def list_skills():
     return jsonify({'skills': skills, 'total': len(skills)})
 
 
+def _set_skill_active(skill_id: str, is_active: bool):
+    """Enable or disable a built-in skill for the current user; 404 for unknown ids."""
+    from models import db, UserSkillActivation
+    from services.skills_engine import get_skills_engine
+    if skill_id not in get_skills_engine()._builtin_skills:
+        return jsonify({'error': 'Unknown skill.'}), 404
+    row = UserSkillActivation.query.filter_by(user_id=current_user.id, skill_id=skill_id).first()
+    if row is None:
+        row = UserSkillActivation(user_id=current_user.id, skill_id=skill_id,
+                                  activation_source='manual')
+        db.session.add(row)
+    row.is_active = is_active
+    db.session.commit()
+    return jsonify({'success': True, 'skill_id': skill_id, 'is_active': is_active})
+
+
 @skills_bp.route('/<skill_id>/activate', methods=['POST'])
 @login_required
 def activate_skill(skill_id):
     """Enable a skill for the current user."""
-    from models import db, UserSkillActivation
-    row = UserSkillActivation.query.filter_by(user_id=current_user.id, skill_id=skill_id).first()
-    if row:
-        row.is_active = True
-    else:
-        row = UserSkillActivation(
-            user_id=current_user.id,
-            skill_id=skill_id,
-            is_active=True,
-            activation_source='manual',
-        )
-        db.session.add(row)
-    db.session.commit()
-    return jsonify({'success': True, 'skill_id': skill_id, 'is_active': True})
+    return _set_skill_active(skill_id, True)
 
 
 @skills_bp.route('/<skill_id>/activate', methods=['DELETE'])
 @login_required
 def deactivate_skill(skill_id):
     """Disable a skill for the current user."""
-    from models import db, UserSkillActivation
-    row = UserSkillActivation.query.filter_by(user_id=current_user.id, skill_id=skill_id).first()
-    if row:
-        row.is_active = False
-    else:
-        row = UserSkillActivation(
-            user_id=current_user.id,
-            skill_id=skill_id,
-            is_active=False,
-            activation_source='manual',
-        )
-        db.session.add(row)
-    db.session.commit()
-    return jsonify({'success': True, 'skill_id': skill_id, 'is_active': False})
+    return _set_skill_active(skill_id, False)
 
 
 @skills_bp.route('/learned', methods=['GET'])

@@ -2513,6 +2513,18 @@ submit only stops edited questions, not a learner reading the answers; passing o
 module complete. `_quiz_cache` is per-process and unbounded by module count (fine: the curriculum
 is fixed).
 
+2026-12-20 scheduled review: **the platform audit log is admin-only.** `/admin/audit-log` lists every
+user's email, tool calls and error text across all organizations, but was gated on
+`Permission.VIEW_AUDIT_LOGS`, which the platform `approver` role also held, so an approver (no
+tenant boundary, see Admin Access) could read other teams' activity. It is now `@admin_required`
+and approvers no longer hold that permission. `/api/skills/<id>/activate` (POST/DELETE) now 404s an
+id that isn't a loaded built-in skill (any string was stored; one over the 100-char column 500s on
+Postgres); both share `_set_skill_active()`. Guard: `tests/test_review_2026_12_20.py`. Noted, not
+changed: ~40 JSON handlers in `app.py` (plus `routes/drift.py`, `routes/changes.py`,
+`routes/billing.py:577`, `routes/api_gateway.py:441/572/575`, `api/v1/tools.py`) still return
+`str(e)`, the caller's own account data in most cases; `services/api_gateway.update_webhook` can
+change a URL without the SSRF check, but nothing calls it.
+
 2026-12-16 scheduled review: **Drift works for ordinary accounts.** Capture from AWS, Run
 Drift Scan, add/remove baseline and Terraform import (`routes/drift.py`) were `@approver_required`,
 the *platform* role only a platform admin can grant, so every customer got "Approver access
