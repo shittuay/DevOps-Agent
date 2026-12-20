@@ -6,9 +6,7 @@ from flask import Blueprint, render_template, request, jsonify, flash, redirect,
 from flask_login import login_required, current_user
 from models import db, User, UsageLog, Conversation, ChatMessage
 from services.rbac import (
-    admin_required, approver_required, require_permission, require_role,
-    Permission, Role, get_all_roles, get_assignable_roles,
-    get_user_role, user_can_manage_user, RBACContext
+    admin_required, get_all_roles, get_assignable_roles, user_can_manage_user
 )
 from datetime import datetime, timedelta
 import logging
@@ -260,9 +258,13 @@ def delete_user(user_id):
 
 @admin_bp.route('/audit-log')
 @login_required
-@require_permission(Permission.VIEW_AUDIT_LOGS)
+@admin_required
 def audit_log():
-    """View system audit log."""
+    """View the platform-wide audit log (every user's emails, tools and errors).
+
+    Admin only: the platform 'approver' role has no tenant boundary, so it must not
+    read other organizations' activity.
+    """
     page = request.args.get('page', 1, type=int)
     per_page = min(max(request.args.get('per_page', 50, type=int), 1), 200)
 

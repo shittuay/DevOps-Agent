@@ -82,7 +82,6 @@ ROLE_PERMISSIONS = {
         Permission.DELETE,
         Permission.APPROVE,
         Permission.MANAGE_TEAMS,
-        Permission.VIEW_AUDIT_LOGS,
         Permission.MANAGE_API_KEYS,
         Permission.MANAGE_CREDENTIALS
     },
