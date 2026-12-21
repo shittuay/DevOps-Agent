@@ -959,7 +959,7 @@ def _execute_tool(req) -> dict:
             return {'success': False, 'error': str(e)}
         # A risky read (e.g. a secret value) is not a mutation, so the helper
         # leaves the cache alone; an approved action always clears it.
-        _invalidate_read_cache(req.requester_id)
+        agent._invalidate_user_read_cache(req.requester_id)
         return result
     except Exception as e:
         logger.error(f"_execute_tool failed for {req.tool_name}: {e}", exc_info=True)
@@ -1031,19 +1031,6 @@ def gate_api_call(user, tool_name: str, params: dict, risk_level: str,
     if not outcome.get('success'):
         return 409, {**base, 'error': outcome.get('error', 'Could not confirm')}
     return 200, {**base, 'status': 'executed', 'result': outcome.get('result'), 'ran_now': True}
-
-
-def _invalidate_read_cache(user_id) -> None:
-    """Drop the requester's cached reads so nothing stale contradicts the change just made.
-
-    DevOpsAgent._invoke_tool does this for the chat paths; this path calls the
-    handler directly, so it has to do it itself.
-    """
-    try:
-        from services.tool_cache import READ_CACHE
-        READ_CACHE.invalidate_user(user_id)
-    except Exception as e:
-        logger.warning(f"Read-cache invalidation failed for user {user_id}: {e}")
 
 
 def _expire_stale():
