@@ -10,13 +10,18 @@ from ..utils import get_logger
 
 logger = get_logger(__name__)
 
-# Only binaries in this set may be invoked.  Execution environments (sh, bash,
-# python, perl, nc, …) are intentionally excluded to prevent RCE via the AI.
+# Only binaries in this set may be invoked. Shells and interpreters (sh, bash,
+# python, perl, nc, env, ...) are excluded, and find's exec flags are refused
+# (_FIND_REFUSED_FLAGS), because each runs any program. This is NOT a sandbox:
+# several entries can still run code (awk's system(), GNU sed's `e`, git -c,
+# make, ansible -m shell, docker run, kubectl exec). The boundary is that these
+# tools register only with DEVOPS_AGENT_HOST_TOOLS=true and execute_command is
+# high risk, so every call needs approval.
 _ALLOWED_BINARIES: frozenset = frozenset({
     # File / text inspection
     'cat', 'ls', 'find', 'grep', 'awk', 'sed', 'head', 'tail', 'wc',
     'sort', 'uniq', 'cut', 'tr', 'echo', 'printf', 'date', 'hostname',
-    'uname', 'whoami', 'id', 'env', 'printenv', 'pwd', 'which',
+    'uname', 'whoami', 'id', 'printenv', 'pwd', 'which',
     # System info
     'ps', 'df', 'du', 'free', 'uptime', 'netstat', 'ss',
     # DevOps / cloud CLIs
@@ -45,6 +50,24 @@ def configure_dangerous_commands(extra: Optional[List[str]]) -> None:
     global _dangerous_commands
     added = tuple(p for p in (extra or []) if isinstance(p, str) and p.strip())
     _dangerous_commands = _BUILTIN_DANGEROUS_COMMANDS + added
+
+
+# `find -exec sh -c ...` (and -execdir/-ok/-okdir) runs any program; -delete
+# and the -f* writers delete or write files anywhere find can reach.
+_FIND_REFUSED_FLAGS: frozenset = frozenset({
+    '-exec', '-execdir', '-ok', '-okdir', '-delete',
+    '-fprint', '-fprint0', '-fprintf', '-fls',
+})
+
+
+def _find_refusal(command_args: List[str]) -> Optional[str]:
+    """The refused find flag in this command, or None."""
+    if not command_args or command_args[0] != 'find':
+        return None
+    for arg in command_args[1:]:
+        if arg in _FIND_REFUSED_FLAGS:
+            return arg
+    return None
 
 
 def _normalize(text: str) -> str:
@@ -149,6 +172,21 @@ def execute_command(
                 'execution_time_ms': 0,
                 'dry_run': False,
                 'error': 'binary_not_allowed'
+            }
+
+        refused_flag = _find_refusal(command_args)
+        if refused_flag:
+            logger.warning(f"Blocked find with {refused_flag}: {command}")
+            return {
+                'success': False,
+                'command': command,
+                'stdout': '',
+                'stderr': f"find {refused_flag} is not permitted: it can run programs or "
+                          "change files. Use find to list files only.",
+                'exit_code': -1,
+                'execution_time_ms': 0,
+                'dry_run': False,
+                'error': 'argument_not_allowed'
             }
 
         result = subprocess.run(

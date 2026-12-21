@@ -2612,6 +2612,18 @@ demoting or removing the only active owner. The Kimi rate-limit retry in `core.p
 Smell noted, not changed: `api/v1/conversations.py` hardcodes "Starter plan ($29/month) for 500
 credits" in two trial prompts instead of reading `TIER_DEFINITIONS`.
 
+2026-12-21 scheduled review: **`execute_command`'s allowlist is not a sandbox.** `env` was on it,
+so `env sh -c '...'` ran any program (and walked past the dangerous-command blocklist, since `rm`
+itself isn't allowlisted); `find -exec/-execdir/-ok/-okdir` did the same and `-delete`/`-fprint*`
+removed or wrote files. `env` is gone (`printenv` covers reading the environment) and those find
+flags are refused (`_FIND_REFUSED_FLAGS`). Other entries can still run code (awk `system()`, GNU
+sed `e`, `git -c`, `make`, `ansible -m shell`, `docker run`, `kubectl exec`): the real boundary is
+`DEVOPS_AGENT_HOST_TOOLS` plus high-risk approval, and the module comment now says so. The
+substring blocklist is easy to word around (`rm -fr /`); treat it as a tripwire, not a control.
+`approval_service._invalidate_read_cache` (a copy of `DevOpsAgent._invalidate_user_read_cache`
+whose docstring still said the path "calls the handler directly") was removed. Guard:
+`tests/test_review_2026_12_21.py`.
+
 ### Known gaps found by the 2026-10-14 docs audit (not yet fixed)
 
 - **`docker-compose.yml`'s `app` service has `build: .` but there is no Dockerfile.**
