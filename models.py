@@ -397,31 +397,27 @@ class UserPreferences(db.Model):
 
     def add_favorite_command(self, command):
         """Add command to favorites"""
-        if not self.favorite_commands:
-            self.favorite_commands = []
-
-        if command not in self.favorite_commands:
-            self.favorite_commands.append(command)
+        # Assign a new list: changing a JSON column in place is never saved.
+        favorites = self.favorite_commands or []
+        if command not in favorites:
+            self.favorite_commands = favorites + [command]
             db.session.commit()
 
     def remove_favorite_command(self, command):
         """Remove command from favorites"""
         if self.favorite_commands and command in self.favorite_commands:
-            self.favorite_commands.remove(command)
+            self.favorite_commands = [c for c in self.favorite_commands if c != command]
             db.session.commit()
 
     def add_shortcut(self, shortcut, command):
         """Add custom shortcut"""
-        if not self.custom_shortcuts:
-            self.custom_shortcuts = {}
-
-        self.custom_shortcuts[shortcut] = command
+        self.custom_shortcuts = {**(self.custom_shortcuts or {}), shortcut: command}
         db.session.commit()
 
     def remove_shortcut(self, shortcut):
         """Remove custom shortcut"""
         if self.custom_shortcuts and shortcut in self.custom_shortcuts:
-            del self.custom_shortcuts[shortcut]
+            self.custom_shortcuts = {k: v for k, v in self.custom_shortcuts.items() if k != shortcut}
             db.session.commit()
 
     def get_context_for_prompt(self):
@@ -677,6 +673,14 @@ class UserSubscription(db.Model):
     def reset_monthly_credits(self):
         """Reset credits at the start of a new billing period"""
         from dateutil.relativedelta import relativedelta
+
+        # A cancelled plan runs to the end of the paid period, then becomes the free
+        # plan. Without this it kept its paid tier and refilled every month for good.
+        if self.payment_status == 'cancelled':
+            free_tier = SubscriptionTier.query.filter_by(name='free').first()
+            if free_tier:
+                self.tier = free_tier
+                self.payment_status = 'active'
 
         # Get monthly credits from tier
         monthly_credits = self.tier.monthly_credits

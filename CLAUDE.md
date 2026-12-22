@@ -2497,6 +2497,24 @@ check your account" when it was only queued behind others (`run_queued_at` set,
 "waiting to start"). `alert_stuck_runs` and `_notify_finished` share `_notify_users()` (in-app
 rows committed together, then a push per recipient) instead of two copies of that block.
 
+2026-12-22 scheduled review: **a paid Stripe event is never lost, and a checkout grants once.**
+The webhook handlers caught their own exceptions, so `stripe_webhook()` answered 200 after a failed
+grant and Stripe never retried: they now roll back and **re-raise** (a new handler must too).
+`handle_checkout_completed` records `stripe:checkout:<session id>` in `PaymentWebhookEvent`
+(`_claim_checkout`), and `/billing/success` only processes the caller's own session from the last 24h;
+before, revisiting an old success URL granted that plan again. A cancelled plan kept its paid tier and
+monthly refills for good; `reset_monthly_credits()` now moves it to free when the paid period ends.
+`PUT /api/preferences` set any attribute sent, `user_id` included; both preference endpoints go
+through `services/preference_updates.py` (**a new preference a page saves must be added to
+`WEB_FIELDS`**). Conversation deletes share `services/conversation_cleanup.py`, which also removes
+message feedback (its foreign key made the delete a 500); `/api/feedback` accepts only the caller's
+messages. SSO's `_safe_next` let `///evil.com` through; it uses `_is_safe_redirect`. The model-health
+endpoints are admin-only. Favorites/shortcuts after the first are saved (JSON columns need a new
+object, not an in-place change). Guard: `tests/test_review_2026_12_22.py`. **Still open (needs an
+owner decision):** switching plans opens a second Stripe subscription and nothing cancels the first,
+so the customer pays for both; and there is no in-app way to cancel. Also open: the Celery
+`reset_monthly_credits` task queries columns that don't exist (production runs no Celery).
+
 2026-12-17 scheduled review: **the Coach stops paying for an answer nobody will read.** The
 2026-12-16 keep-alive (`_sse_with_keepalive`) runs the model stream on a worker thread; when the
 learner closed the page, the response generator was closed but the thread kept reading the stream to

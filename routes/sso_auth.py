@@ -14,7 +14,6 @@ import os
 from flask import (Blueprint, request, redirect, url_for, render_template,
                    session, flash, Response)
 from flask_login import login_user
-from urllib.parse import urlparse
 
 from services import sso_service
 
@@ -43,10 +42,10 @@ def _sp_entity_id() -> str:
 
 
 def _safe_next(target: str) -> bool:
-    if not target:
-        return False
-    parsed = urlparse(target)
-    return not parsed.netloc and not parsed.scheme and target.startswith('/')
+    """A path on this site. Shares the login redirect check, which also refuses
+    '///evil.com' and backslashes (browsers read both as another host)."""
+    from routes.auth import _is_safe_redirect
+    return bool(target) and target.startswith('/') and _is_safe_redirect(target)
 
 
 def _begin_login(org, next_url: str = '', test: bool = False):

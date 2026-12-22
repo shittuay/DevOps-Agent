@@ -289,7 +289,7 @@ class TestWebhookIdempotency:
 # ---------------------------------------------------------------------------
 
 class TestCheckoutErrorPaths:
-    """handle_checkout_completed must handle bad data gracefully without crashing."""
+    """handle_checkout_completed ignores what a retry can't fix and raises what it can."""
 
     def test_unknown_user_id_does_not_crash(self, app, db_session):
         from routes.billing import handle_checkout_completed
@@ -300,21 +300,23 @@ class TestCheckoutErrorPaths:
             'metadata': {'user_id': '99999999', 'product_type': 'subscription', 'tier_name': 'starter'},
         })
 
-    def test_unknown_tier_does_not_crash(self, app, db_session):
+    def test_unknown_tier_raises_so_stripe_retries(self, app, db_session):
         from models import db
         from routes.billing import handle_checkout_completed
 
         with app.app_context():
             user = _make_user(db, 'bad_tier_test@example.com')
-            handle_checkout_completed({
-                'customer': 'cus_test',
-                'customer_email': None,
-                'metadata': {
-                    'user_id': str(user.id),
-                    'product_type': 'subscription',
-                    'tier_name': 'nonexistent_tier_xyz',
-                },
-            })
+            # Raised, so the webhook answers 500 and Stripe retries the paid event.
+            with pytest.raises(ValueError):
+                handle_checkout_completed({
+                    'customer': 'cus_test',
+                    'customer_email': None,
+                    'metadata': {
+                        'user_id': str(user.id),
+                        'product_type': 'subscription',
+                        'tier_name': 'nonexistent_tier_xyz',
+                    },
+                })
             # No subscription should have been created
             from models import UserSubscription
             sub = UserSubscription.query.filter_by(user_id=user.id).first()
