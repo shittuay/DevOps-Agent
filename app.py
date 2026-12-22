@@ -4117,6 +4117,7 @@ def api_chat_stream():
 
 @app.route('/api/model/health', methods=['GET'])
 @login_required
+@_admin_required
 def model_health():
     """Return health status of all AI providers."""
     from services.model_failover import get_provider_health
@@ -4133,6 +4134,7 @@ def model_health():
 
 @app.route('/api/model/health/reset', methods=['POST'])
 @login_required
+@_admin_required
 def reset_model_health():
     """Reset health tracking for all AI providers — forces retry on next request."""
     from services.model_failover import _provider_status
@@ -4555,10 +4557,8 @@ def clear_conversation():
         # Clear database messages for this conversation
         conversation_id = session.get('conversation_id')
         if conversation_id:
-            ChatMessage.query.filter_by(
-                user_id=current_user.id,
-                conversation_id=conversation_id
-            ).delete()
+            from services.conversation_cleanup import delete_conversation_messages
+            delete_conversation_messages(current_user.id, conversation_id)
             db.session.commit()
 
         # Create new conversation ID
@@ -4791,7 +4791,6 @@ def load_conversation(conversation_id):
 @login_required
 def delete_conversation(conversation_id):
     """Delete a conversation."""
-    from models import WorkflowExecution, ChatArtifact, ApprovalRequest
     try:
         # Verify conversation belongs to user
         conversation = Conversation.query.filter_by(
@@ -4802,42 +4801,8 @@ def delete_conversation(conversation_id):
         if not conversation:
             return jsonify({'error': 'Conversation not found'}), 404
 
-        # Delete every other row that FKs to this conversation — the DB enforces
-        # these constraints, so leaving any of them behind makes the conversation
-        # delete below fail with an IntegrityError (caught, rolled back, 500).
-        # ChatArtifact.message_id also FKs to chat_messages.id with no cascade,
-        # so it must be deleted BEFORE the ChatMessage delete below, not after —
-        # deleting messages first raises the identical IntegrityError this block
-        # exists to prevent, just one FK hop further out.
-        ChatArtifact.query.filter_by(
-            conversation_id=conversation_id,
-            user_id=current_user.id
-        ).delete()
-        UsageLog.query.filter_by(
-            conversation_id=conversation_id,
-            user_id=current_user.id
-        ).delete()
-        LearningSession.query.filter_by(
-            conversation_id=conversation_id,
-            user_id=current_user.id
-        ).delete()
-        WorkflowExecution.query.filter_by(
-            conversation_id=conversation_id,
-            user_id=current_user.id
-        ).delete()
-        ApprovalRequest.query.filter_by(
-            conversation_id=conversation_id,
-            requester_id=current_user.id
-        ).delete()
-
-        # Delete all messages in this conversation (include user_id for defense in depth)
-        ChatMessage.query.filter_by(
-            conversation_id=conversation_id,
-            user_id=current_user.id
-        ).delete()
-
-        # Delete the conversation
-        db.session.delete(conversation)
+        from services.conversation_cleanup import delete_conversation_rows
+        delete_conversation_rows(current_user.id, conversation)
         db.session.commit()
 
         # If this was the current conversation, start a new one
@@ -4875,17 +4840,19 @@ def get_preferences():
 def update_preferences():
     """Update user preferences."""
     try:
-        data = request.get_json()
+        from services.preference_updates import WEB_FIELDS, apply_preferences
+        data = request.get_json(silent=True)
         prefs = UserPreferences.query.filter_by(user_id=current_user.id).first()
 
         if not prefs:
             prefs = UserPreferences(user_id=current_user.id)
             db.session.add(prefs)
 
-        # Update preferences
-        for key, value in data.items():
-            if hasattr(prefs, key):
-                setattr(prefs, key, value)
+        try:
+            apply_preferences(prefs, data, WEB_FIELDS)
+        except ValueError as e:
+            db.session.rollback()
+            return jsonify({'error': str(e)}), 400
 
         db.session.commit()
 
@@ -5233,15 +5200,25 @@ def learning_scenarios():
 def submit_feedback():
     """Submit feedback for a message."""
     try:
-        data = request.get_json()
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({'error': 'Send a JSON object'}), 400
         message_id = data.get('message_id')
         rating = data.get('rating')
+        feedback_text = data.get('feedback_text')
 
-        if not message_id or not rating:
-            return jsonify({'error': 'Message ID and rating are required'}), 400
+        if type(message_id) is not int or type(rating) is not int:
+            return jsonify({'error': 'Message ID and rating are required, as whole numbers'}), 400
 
         if rating < 1 or rating > 5:
             return jsonify({'error': 'Rating must be between 1 and 5'}), 400
+        if feedback_text is not None and not isinstance(feedback_text, str):
+            return jsonify({'error': 'Feedback text must be text'}), 400
+
+        # Only your own messages: ids are sequential, and a feedback row on someone
+        # else's message stopped them deleting their conversation (foreign key).
+        if not ChatMessage.query.filter_by(id=message_id, user_id=current_user.id).first():
+            return jsonify({'error': 'Message not found'}), 404
 
         # Check if feedback already exists
         existing = ResponseFeedback.query.filter_by(
@@ -5252,14 +5229,14 @@ def submit_feedback():
         if existing:
             # Update existing feedback
             existing.rating = rating
-            existing.feedback_text = data.get('feedback_text')
+            existing.feedback_text = feedback_text
         else:
             # Create new feedback
             feedback = ResponseFeedback(
                 user_id=current_user.id,
                 message_id=message_id,
                 rating=rating,
-                feedback_text=data.get('feedback_text')
+                feedback_text=feedback_text
             )
             db.session.add(feedback)
 

@@ -2,6 +2,7 @@
 Billing, subscription, credits, and Stripe webhook routes.
 """
 import os
+import time
 from datetime import datetime
 
 from flask import Blueprint, render_template, request, jsonify, redirect, url_for, g
@@ -153,6 +154,29 @@ def billing():
     )
 
 
+# Stripe Checkout sessions expire after 24 hours, so an older one is a replay.
+_CHECKOUT_MAX_AGE_SECONDS = 24 * 3600
+
+
+def _is_own_recent_checkout(session, user_id: int) -> bool:
+    """True if this checkout belongs to the user and was opened in the last day.
+
+    /billing/success?session_id= takes any session id, and a paid session stays
+    'paid' forever: without this, an old one could grant its plan again later.
+    """
+    if str((session.get('metadata') or {}).get('user_id') or '') != str(user_id):
+        return False
+    return time.time() - (session.get('created') or 0) <= _CHECKOUT_MAX_AGE_SECONDS
+
+
+def _process_checkout_inline(session) -> None:
+    """Success-page safety net. The webhook still grants the purchase if this fails."""
+    try:
+        handle_checkout_completed(session)
+    except Exception:
+        logger.warning("Inline checkout processing failed; waiting for the webhook")
+
+
 @billing_bp.route('/billing/success')
 @login_required
 def billing_success():
@@ -167,7 +191,9 @@ def billing_success():
             metadata = session_obj.get('metadata', {})
             product_type = metadata.get('product_type')
             payment_status = session_obj.get('payment_status', '')
-            if payment_status == 'paid' or session_obj.get('status') == 'complete':
+            if not _is_own_recent_checkout(session_obj, current_user.id):
+                logger.warning(f"Ignoring old or foreign checkout session for user {current_user.id}")
+            elif payment_status == 'paid' or session_obj.get('status') == 'complete':
                 user_sub = UserSubscription.query.filter_by(user_id=current_user.id).first()
                 if product_type == 'subscription':
                     tier_name = metadata.get('tier_name')
@@ -175,7 +201,7 @@ def billing_success():
                     # Check if webhook already processed this
                     if not user_sub or (expected_tier and user_sub.tier_id != expected_tier.id):
                         logger.info(f"Processing checkout inline (webhook may not have fired yet) for user {current_user.id}")
-                        handle_checkout_completed(session_obj)
+                        _process_checkout_inline(session_obj)
                 elif product_type == 'credit_pack':
                     # For credit packs, check if payment_intent already recorded
                     payment_intent = session_obj.get('payment_intent')
@@ -184,7 +210,7 @@ def billing_success():
                     ).first() if payment_intent else None
                     if not existing:
                         logger.info(f"Processing credit pack inline for user {current_user.id}")
-                        handle_checkout_completed(session_obj)
+                        _process_checkout_inline(session_obj)
 
     return redirect(url_for('.billing') + '?success=true')
 
@@ -625,6 +651,32 @@ def stripe_webhook():
 # ==================== WEBHOOK HANDLERS ====================
 
 
+# Handlers roll back and re-raise on failure: stripe_webhook() then answers 500 and
+# Stripe retries. Swallowing the error here would lose a paid event for good.
+
+
+def _claim_checkout(session) -> bool:
+    """Record that this checkout is being granted; False if it already was.
+
+    The webhook and the success page can both see the same session (at the same
+    moment, too), and only one may grant it. Flushed, not committed: it commits with
+    the grant, so a failed grant can be retried.
+    """
+    from sqlalchemy.exc import IntegrityError
+    session_id = session.get('id')
+    if not session_id:
+        return True
+    try:
+        with db.session.begin_nested():
+            db.session.add(PaymentWebhookEvent(
+                id=f'stripe:checkout:{session_id}', gateway='stripe',
+                event_type='checkout.granted'))
+    except IntegrityError:
+        logger.info(f"Checkout {session_id} was already granted, skipping")
+        return False
+    return True
+
+
 def handle_checkout_completed(session):
     """Handle successful checkout session."""
     try:
@@ -642,6 +694,11 @@ def handle_checkout_completed(session):
             user = User.query.filter_by(email=customer_email).first()
         if not user:
             logger.error(f"User not found for checkout session. user_id={user_id_str}, email={customer_email}")
+            return
+
+        if not _claim_checkout(session):
+            # Keep the webhook's own event row, so a redelivery is a plain duplicate.
+            db.session.commit()
             return
 
         if product_type == 'subscription':
@@ -776,6 +833,7 @@ def handle_checkout_completed(session):
     except Exception as e:
         logger.error(f"Error handling checkout: {str(e)}", exc_info=True)
         db.session.rollback()
+        raise
 
 
 def handle_invoice_payment_succeeded(invoice):
@@ -797,12 +855,15 @@ def handle_invoice_payment_succeeded(invoice):
             ).first()
 
         if not user_subscription:
-            logger.error(
-                f"No subscription found for recurring invoice. "
-                f"Stripe customer={customer_id}, sub={subscription_id}. "
-                f"Credits NOT granted — manual intervention required."
-            )
-            raise ValueError(f"Subscription not found for customer={customer_id} sub={subscription_id}")
+            # Not raised: a retry can't create the missing row. A first invoice often
+            # arrives before checkout.session.completed, which grants the plan itself.
+            if invoice.get('billing_reason') != 'subscription_create':
+                logger.error(
+                    f"No subscription found for recurring invoice. "
+                    f"Stripe customer={customer_id}, sub={subscription_id}. "
+                    f"Credits NOT granted — manual intervention required."
+                )
+            return
 
         # Save customer_id if we found by subscription_id
         if customer_id and not user_subscription.stripe_customer_id:
@@ -824,6 +885,7 @@ def handle_invoice_payment_succeeded(invoice):
     except Exception as e:
         logger.error(f"Error handling invoice payment: {str(e)}", exc_info=True)
         db.session.rollback()
+        raise
 
 
 def handle_subscription_deleted(subscription):
@@ -842,6 +904,7 @@ def handle_subscription_deleted(subscription):
     except Exception as e:
         logger.error(f"Error handling subscription deletion: {str(e)}", exc_info=True)
         db.session.rollback()
+        raise
 
 
 def handle_invoice_payment_failed(invoice):
@@ -894,6 +957,7 @@ def handle_invoice_payment_failed(invoice):
     except Exception as e:
         logger.error(f"Error handling payment failure: {str(e)}", exc_info=True)
         db.session.rollback()
+        raise
 
 
 def handle_customer_subscription_updated(stripe_subscription):
@@ -940,3 +1004,4 @@ def handle_customer_subscription_updated(stripe_subscription):
     except Exception as e:
         logger.error(f"Error handling subscription update: {str(e)}", exc_info=True)
         db.session.rollback()
+        raise

@@ -54,6 +54,11 @@ NGN prices stored in `NGNPriceConfig` table. Each row has a `stripe_price_id_ngn
 - `/api/credits/purchase` — DISABLED (returns 403). Legacy endpoint that granted free credits.
 - Credits/subscriptions MUST only be granted via webhook handlers after Stripe verification.
 - All webhooks use `PaymentWebhookEvent` for idempotency (format: `{gateway}:{event_id}`).
+- Each checkout is granted once, by webhook or success page: `stripe:checkout:{session_id}` in the same table.
+- `/billing/success` only processes the signed-in user's own session, opened in the last 24 hours.
+- Webhook handlers must re-raise on failure, so the webhook answers 500 and Stripe retries.
+- A cancelled subscription keeps its plan to the end of the paid period, then becomes the free plan.
+- **Known gap:** changing plan creates a second Stripe subscription; the old one is not cancelled and keeps charging.
 
 ## Stripe Environment Variables
 

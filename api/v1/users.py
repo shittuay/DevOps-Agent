@@ -122,7 +122,7 @@ def update_user_preferences():
     from models import db, UserPreferences
 
     user_id = g.api_user.id
-    data = request.get_json() or {}
+    data = request.get_json(silent=True)
 
     prefs = UserPreferences.query.filter_by(user_id=user_id).first()
 
@@ -130,19 +130,12 @@ def update_user_preferences():
         prefs = UserPreferences(user_id=user_id)
         db.session.add(prefs)
 
-    # Update allowed preference fields
-    allowed_fields = [
-        'aws_default_region', 'aws_default_instance_type',
-        'azure_default_region', 'azure_default_vm_size',
-        'gcp_default_region', 'gcp_default_zone',
-        'k8s_default_namespace', 'k8s_default_replicas',
-        'preferred_cloud_provider', 'enable_cost_warnings',
-        'enable_suggestions', 'verbose_mode'
-    ]
-
-    for field in allowed_fields:
-        if field in data:
-            setattr(prefs, field, data[field])
+    from services.preference_updates import API_FIELDS, apply_preferences
+    try:
+        apply_preferences(prefs, data, API_FIELDS)
+    except ValueError as e:
+        db.session.rollback()
+        return jsonify({'error': 'Bad request', 'message': str(e)}), 400
 
     db.session.commit()
 
