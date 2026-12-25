@@ -36,6 +36,7 @@ class User(UserMixin, db.Model):
     failed_login_attempts = db.Column(db.Integer, default=0)
     locked_until = db.Column(db.DateTime, nullable=True)
     last_login_ip = db.Column(db.String(45), nullable=True)  # IPv6 support
+    session_epoch = db.Column(db.Integer, default=0)  # raised by end_all_sessions()
 
     # Role-based access control
     role = db.Column(db.String(20), default='user')  # user, admin, approver, viewer
@@ -100,6 +101,33 @@ class User(UserMixin, db.Model):
     def check_password(self, password):
         """Verify password against hash"""
         return bcrypt.checkpw(password.encode('utf-8'), self.password_hash.encode('utf-8'))
+
+    def get_id(self):
+        """What Flask-Login stores in the session and remember-me cookies.
+
+        Plain id until sessions are first ended, so older cookies stay valid.
+        """
+        return f'{self.id}:{self.session_epoch}' if self.session_epoch else str(self.id)
+
+    @classmethod
+    def from_session_id(cls, session_id):
+        """The user a get_id() value belongs to, or None if it is malformed or was ended."""
+        user_id, _, epoch = str(session_id).partition(':')
+        try:
+            user_id, epoch = int(user_id), int(epoch or 0)
+        except ValueError:
+            return None
+        user = db.session.get(cls, user_id)
+        return user if user and (user.session_epoch or 0) == epoch else None
+
+    def end_all_sessions(self):
+        """Sign this user out everywhere and disconnect MCP connectors. Caller commits.
+
+        API keys are left alone: they are listed and revoked in Settings.
+        """
+        self.session_epoch = (self.session_epoch or 0) + 1
+        MCPOAuthToken.query.filter_by(user_id=self.id).delete()
+        MCPOAuthCode.query.filter_by(user_id=self.id).delete()
 
     def get_avatar_initials(self):
         """Get user initials for avatar"""

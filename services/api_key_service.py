@@ -244,6 +244,8 @@ class APIKeyService:
             allowed_ips=old_key.allowed_ips,
             rate_limit=old_key.rate_limit
         )
+        # revoke_key() commits this. Without it a key due to expire became permanent.
+        new_api_key.expires_at = old_key.expires_at
 
         # Revoke old key
         self.revoke_key(key_id, user_id)

@@ -4530,3 +4530,23 @@ set and `run_started_at` null now get "it hasn't started yet; nothing has been c
 The in-app + push code it shared in copy with `_notify_finished` is now `_notify_users()`.
 Guard: `tests/test_stuck_approval_alert.py::test_queued_run_not_yet_started_is_not_called_cut_off`.
 
+
+## 2026-12-25: Access outlived the event that should have ended it
+
+**Found by:** scheduled code review; each item reproduced in a failing test first.
+
+- **Account reset and admin lock left sessions alive.** Flask-Login's default `get_id()` is the bare
+  user id, so a cookie (remember-me: 30 days) stayed valid after the account's credentials were reset,
+  and `locked_until` is only read at sign-in. MCP access (30 days) and refresh (90 days) tokens
+  survived both too. **Fix:** `User.session_epoch` + `end_all_sessions()`, called by both.
+- **MCP tokens never expired in a running process.** `_lookup_token_db()` answered from a dict with no
+  expiry and nothing ever removed entries, so expired tokens worked until the next restart. The dict
+  for auth codes was also consulted when the database had no such code, so a code redeemed on one
+  worker could be replayed on the one that issued it (PKCE still applied). **Fix:** both dicts
+  removed; the database is the only store, and a token that can't be saved is a 500, not a dead token.
+- **Rotating an API key dropped its expiry**, turning a 7-day key into a permanent one. **Fix:**
+  `rotate_key()` copies `expires_at`.
+- **Budget alert edits skipped the create checks** (negative amounts accepted, text gave a 500), and
+  creation accepted `nan`/`inf`. **Fix:** one `_budget_threshold()`.
+
+Guard: `tests/test_review_2026_12_25.py`.

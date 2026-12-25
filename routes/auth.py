@@ -567,6 +567,8 @@ def reset_password():
         user.set_password(password)
         user.password_reset_token = None
         user.password_reset_expires = None
+        # Whoever knew the old password may still be signed in, or have connected Claude.
+        user.end_all_sessions()
         db.session.commit()
 
         security_logger.info(f"Password reset successfully for user {user.email}")

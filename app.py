@@ -2,6 +2,7 @@
 Flask Web Interface for DevOps Agent with API Key Configuration and Authentication
 """
 from src.utils.client_ip import client_ip
+import math
 import hmac
 from html import escape as html_escape
 import os
@@ -347,7 +348,7 @@ login_manager.login_message = 'Please log in to access this page.'
 
 @login_manager.user_loader
 def load_user(user_id):
-    return User.query.get(int(user_id))
+    return User.from_session_id(user_id)
 
 # Register blueprints
 from routes.auth import auth_bp
@@ -2595,6 +2596,15 @@ def test_notification_channel(channel_id):
         return jsonify({'success': False, 'error': str(e)})
 
 
+def _budget_threshold(value) -> float | None:
+    """A positive, finite amount, or None if it isn't one."""
+    try:
+        amount = float(value)
+    except (TypeError, ValueError):
+        return None
+    return amount if math.isfinite(amount) and amount > 0 else None
+
+
 @app.route('/api/budget-alerts', methods=['GET', 'POST'])
 @login_required
 def budget_alerts():
@@ -2607,13 +2617,10 @@ def budget_alerts():
 
     data = request.get_json(silent=True) or {}
     name = str(data.get('name') or '').strip()[:100]
-    try:
-        threshold = float(data.get('threshold_amount', 0))
-    except (TypeError, ValueError):
-        threshold = 0
+    threshold = _budget_threshold(data.get('threshold_amount'))
     period = data.get('period', 'monthly')
 
-    if not name or threshold <= 0:
+    if not name or threshold is None:
         return jsonify({'error': 'Name and positive threshold amount are required'}), 400
     if period not in ('monthly', 'weekly', 'daily'):
         return jsonify({'error': 'Period must be monthly, weekly or daily'}), 400
@@ -2644,13 +2651,22 @@ def manage_budget_alert(alert_id):
         db.session.commit()
         return jsonify({'success': True})
 
-    data = request.get_json()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Send a JSON object'}), 400
+    name = str(data.get('name') or '').strip()[:100]
+    threshold = _budget_threshold(data.get('threshold_amount'))
+    if ('name' in data and not name) or ('threshold_amount' in data and threshold is None):
+        return jsonify({'error': 'Name and positive threshold amount are required'}), 400
+    if not isinstance(data.get('is_active', True), bool):
+        return jsonify({'error': 'is_active must be true or false'}), 400
+
     if 'is_active' in data:
         alert.is_active = data['is_active']
     if 'threshold_amount' in data:
-        alert.threshold_amount = data['threshold_amount']
+        alert.threshold_amount = threshold
     if 'name' in data:
-        alert.name = data['name']
+        alert.name = name
 
     db.session.commit()
     return jsonify({'success': True, 'alert': alert.to_dict()})

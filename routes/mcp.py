@@ -117,9 +117,6 @@ _BUILTIN_CLIENT_REDIRECT_URIS = frozenset(
     ).split(',') if u.strip()
 )
 
-# in-memory stores (restart clears them — users just re-auth)
-_oauth_codes:   Dict[str, Dict[str, Any]] = {}   # code  → {user_id, expires, redirect_uri}
-_oauth_tokens:  Dict[str, int]            = {}   # token → user_id  (L1 cache; DB is source of truth)
 _registered_clients: Dict[str, Dict[str, Any]] = {}  # client_id → registration metadata
 _oauth_lock = threading.Lock()
 _CODE_TTL    = 300          # 5 min
@@ -129,59 +126,39 @@ _REFRESH_TTL = 86400 * 90   # refresh tokens: 90 days
 
 # ── DB-backed token helpers ───────────────────────────────────────────────────
 
+# The database is the only store for tokens and auth codes. A per-process copy kept
+# honouring access tokens after they expired or were revoked, and let an auth code
+# redeemed on one worker be replayed on the worker that issued it.
+
 def _store_token_db(token: str, user_id: int, kind: str = 'access',
                      client_id: Optional[str] = None) -> None:
-    """Persist an OAuth token to the database and warm the in-memory cache."""
-    from datetime import datetime, timedelta
+    """Persist an OAuth token. Raises if it can't be saved: it would never be accepted."""
+    from datetime import timedelta
+    from models import MCPOAuthToken, db
     ttl = _REFRESH_TTL if kind == 'refresh' else _TOKEN_TTL
-    try:
-        from models import MCPOAuthToken, db
-        from flask import current_app
-        with current_app.app_context():
-            row = MCPOAuthToken(
-                token=token,
-                user_id=user_id,
-                token_kind=kind,
-                client_id=client_id,
-                expires_at=utcnow() + timedelta(seconds=ttl),
-            )
-            db.session.add(row)
-            # Prune tokens that expired more than a day ago (keep the table tidy)
-            cutoff = utcnow() - timedelta(days=1)
-            MCPOAuthToken.query.filter(MCPOAuthToken.expires_at < cutoff).delete()
-            db.session.commit()
-    except Exception as e:
-        logger.warning(f"MCP: failed to persist token to DB (falling back to memory-only): {e}")
-    # Only access tokens authenticate requests — never cache refresh tokens
-    # where _authenticate() would find them.
-    if kind == 'access':
-        with _oauth_lock:
-            _oauth_tokens[token] = user_id
+    db.session.add(MCPOAuthToken(
+        token=token,
+        user_id=user_id,
+        token_kind=kind,
+        client_id=client_id,
+        expires_at=utcnow() + timedelta(seconds=ttl),
+    ))
+    # Prune tokens that expired more than a day ago (keep the table tidy)
+    cutoff = utcnow() - timedelta(days=1)
+    MCPOAuthToken.query.filter(MCPOAuthToken.expires_at < cutoff).delete()
+    db.session.commit()
 
 
 def _lookup_token_db(token: str) -> Optional[int]:
-    """Look up an ACCESS token: L1 = in-memory cache, L2 = database."""
-    # L1: in-memory cache
-    with _oauth_lock:
-        uid = _oauth_tokens.get(token)
-    if uid is not None:
-        return uid
-
-    # L2: database (handles server restarts)
+    """The user an unexpired ACCESS token belongs to, else None."""
+    from models import MCPOAuthToken, db
     try:
-        from models import MCPOAuthToken
-        from flask import current_app
-        with current_app.app_context():
-            row = MCPOAuthToken.query.filter_by(token=token, token_kind='access').first()
-            if row and not row.is_expired():
-                # Warm the cache for subsequent requests
-                with _oauth_lock:
-                    _oauth_tokens[row.token] = row.user_id
-                return row.user_id
+        row = MCPOAuthToken.query.filter_by(token=token, token_kind='access').first()
     except Exception as e:
+        db.session.rollback()
         logger.warning(f"MCP: DB token lookup failed: {e}")
-
-    return None
+        return None
+    return row.user_id if row and not row.is_expired() else None
 
 
 def _consume_refresh_token_db(token: str, client_id: Optional[str] = None,
@@ -318,67 +295,44 @@ def _lookup_client_db(client_id: str) -> Optional[Dict[str, Any]]:
 # exchange (→ invalid_grant → failed connection). Mirrors the token helpers.
 
 def _store_code_db(code: str, user_id: int, redirect_uri: str, code_challenge: str) -> None:
-    """Persist an auth code to the DB (shared by all workers) and warm L1 cache."""
-    from datetime import datetime, timedelta
-    try:
-        from models import MCPOAuthCode, db
-        from flask import current_app
-        with current_app.app_context():
-            row = MCPOAuthCode(
-                code=code,
-                user_id=user_id,
-                redirect_uri=redirect_uri,
-                code_challenge=code_challenge or '',
-                expires_at=utcnow() + timedelta(seconds=_CODE_TTL),
-            )
-            db.session.add(row)
-            # Prune already-expired codes to keep the table tidy
-            MCPOAuthCode.query.filter(MCPOAuthCode.expires_at < utcnow()).delete()
-            db.session.commit()
-    except Exception as e:
-        logger.warning(f"MCP: failed to persist auth code to DB (memory-only fallback): {e}")
-    # Always warm the local in-memory store (L1 / fallback if DB is unavailable)
-    with _oauth_lock:
-        _oauth_codes[code] = {
-            'user_id':        user_id,
-            'redirect_uri':   redirect_uri,
-            'expires':        time.time() + _CODE_TTL,
-            'code_challenge': code_challenge,
-        }
+    """Persist an auth code. Raises if it can't be saved: it could never be redeemed."""
+    from datetime import timedelta
+    from models import MCPOAuthCode, db
+    db.session.add(MCPOAuthCode(
+        code=code,
+        user_id=user_id,
+        redirect_uri=redirect_uri,
+        code_challenge=code_challenge or '',
+        expires_at=utcnow() + timedelta(seconds=_CODE_TTL),
+    ))
+    # Prune already-expired codes to keep the table tidy
+    MCPOAuthCode.query.filter(MCPOAuthCode.expires_at < utcnow()).delete()
+    db.session.commit()
 
 
 def _consume_code_db(code: str) -> Optional[Dict[str, Any]]:
-    """Single-use: atomically fetch+delete the auth code from the DB (authoritative,
-    shared across workers). Falls back to in-memory only if the DB is unavailable."""
+    """Single-use: atomically fetch and delete an auth code. None if unknown or already used."""
+    from datetime import timezone
+    from models import MCPOAuthCode, db
     try:
-        from datetime import datetime, timezone
-        from models import MCPOAuthCode, db
-        from flask import current_app
-        with current_app.app_context():
-            row = MCPOAuthCode.query.filter_by(code=code).first()
-            if row is not None:
-                rec = {
-                    'user_id':        row.user_id,
-                    'redirect_uri':   row.redirect_uri,
-                    # expires_at is a naive datetime holding a UTC value (from
-                    # utcnow()). Calling .timestamp() directly on it
-                    # would make Python interpret it as *local* server time,
-                    # silently shifting the expiry by the server's UTC offset —
-                    # tag it UTC explicitly before converting to epoch.
-                    'expires':        row.expires_at.replace(tzinfo=timezone.utc).timestamp(),
-                    'code_challenge': row.code_challenge or '',
-                }
-                # Atomic single-use: only the request that deletes the row wins
-                deleted = MCPOAuthCode.query.filter_by(code=code).delete()
-                db.session.commit()
-                with _oauth_lock:
-                    _oauth_codes.pop(code, None)
-                return rec if deleted else None
+        row = MCPOAuthCode.query.filter_by(code=code).first()
+        if row is None:
+            return None
+        rec = {
+            'user_id':        row.user_id,
+            'redirect_uri':   row.redirect_uri,
+            # expires_at is naive UTC; without the tag .timestamp() reads it as local time.
+            'expires':        row.expires_at.replace(tzinfo=timezone.utc).timestamp(),
+            'code_challenge': row.code_challenge or '',
+        }
+        # Atomic single-use: only the request that deletes the row wins
+        deleted = MCPOAuthCode.query.filter_by(code=code).delete()
+        db.session.commit()
+        return rec if deleted else None
     except Exception as e:
-        logger.warning(f"MCP: DB code consume failed, trying memory: {e}")
-    # Fallback: in-memory (only reached if the DB write failed at issue time)
-    with _oauth_lock:
-        return _oauth_codes.pop(code, None)
+        db.session.rollback()
+        logger.warning(f"MCP: auth code lookup failed: {e}")
+        return None
 
 
 # ── Tool registry (loaded once, cached) ─────────────────────────────────────
@@ -623,13 +577,12 @@ def _authenticate() -> Optional[Dict[str, Any]]:
     raw_auth = request.headers.get('Authorization', '')
     bearer = raw_auth.removeprefix('Bearer ').strip()
     logger.info(f"MCP auth: method={request.method} path={request.path} "
-                f"has_auth_header={bool(raw_auth)} bearer_len={len(bearer)} "
-                f"oauth_tokens_count={len(_oauth_tokens)}")
+                f"has_auth_header={bool(raw_auth)} bearer_len={len(bearer)}")
     if not bearer:
         logger.warning("MCP auth: no bearer token in request")
         return None
 
-    # 1. Check OAuth access tokens (L1 memory cache → L2 database)
+    # 1. Check OAuth access tokens
     uid = _lookup_token_db(bearer)
     if uid is not None:
         logger.info(f"MCP auth: OAuth token accepted for user_id={uid}")
@@ -637,7 +590,7 @@ def _authenticate() -> Optional[Dict[str, Any]]:
             def __init__(self, user_id): self.user_id = user_id
         return _OAuthUser(uid)
 
-    logger.warning(f"MCP auth: OAuth token not found (memory+DB), trying API key lookup")
+    logger.warning(f"MCP auth: OAuth token not found, trying API key lookup")
     # 2. Fall back to API key lookup
     try:
         from services.api_gateway import APIGatewayService
@@ -1537,8 +1490,14 @@ def _issue_token_response(user_id: int, client_id: Optional[str] = None):
     """Issue a fresh access + refresh token pair (used by both grant types)."""
     access_token  = secrets.token_urlsafe(48)
     refresh_token = secrets.token_urlsafe(48)
-    _store_token_db(access_token, user_id, kind='access', client_id=client_id)
-    _store_token_db(refresh_token, user_id, kind='refresh', client_id=client_id)
+    try:
+        _store_token_db(access_token, user_id, kind='access', client_id=client_id)
+        _store_token_db(refresh_token, user_id, kind='refresh', client_id=client_id)
+    except Exception as e:
+        from models import db
+        db.session.rollback()
+        logger.error(f"MCP OAuth: could not save tokens for user_id={user_id}: {e}")
+        return _token_error('server_error', 'Could not issue a token, please try again', 500)
     logger.info(f"MCP OAuth: token issued for user_id={user_id} "
                 f"token_prefix={access_token[:8]}...")
 

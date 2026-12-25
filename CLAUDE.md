@@ -2497,6 +2497,21 @@ check your account" when it was only queued behind others (`run_queued_at` set,
 "waiting to start"). `alert_stuck_runs` and `_notify_finished` share `_notify_users()` (in-app
 rows committed together, then a push per recipient) instead of two copies of that block.
 
+2026-12-25 scheduled review: **access ends when it should.** A password reset or an admin lock left
+already signed-in browsers and MCP connectors working (cookies held only the user id; the lock is
+checked only at sign-in). `User.end_all_sessions()` raises `User.session_epoch`, which `get_id()`
+puts in the cookie and `User.from_session_id()` (the user loader) compares, and deletes the user's
+MCP tokens and codes; cookies from before the column keep working until the first bump. API keys are
+not touched. **MCP tokens and auth codes live only in the database:** the per-process copies honoured
+expired access tokens until a restart, and let a code redeemed on one worker be replayed on the
+worker that issued it. Don't bring a cache back without expiry and revocation. Rotating an API key
+now keeps `expires_at` (it made expiring keys permanent), and the unused second copy
+(`APIGatewayService.rotate_api_key`) is gone. Budget alert edits use the create rules
+(`_budget_threshold`, finite and positive). Guard: `tests/test_review_2026_12_25.py`. Noted, not
+changed: MCP tokens are stored unhashed; an admin lock doesn't stop the user's API keys;
+switching from email codes to an authenticator app doesn't ask for the password;
+`/api/admin/add-credits` is gated on an owner email in source.
+
 2026-12-17 scheduled review: **the Coach stops paying for an answer nobody will read.** The
 2026-12-16 keep-alive (`_sse_with_keepalive`) runs the model stream on a worker thread; when the
 learner closed the page, the response generator was closed but the thread kept reading the stream to

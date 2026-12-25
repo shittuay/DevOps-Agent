@@ -175,6 +175,8 @@ def lock_user(user_id):
 
     duration_hours = request.json.get('duration', 24)
     user.locked_until = utcnow() + timedelta(hours=duration_hours)
+    # The lock is only checked at sign-in, so end the sessions that already exist.
+    user.end_all_sessions()
     db.session.commit()
 
     logger.warning(
