@@ -565,6 +565,8 @@ def reset_password():
             return render_template('reset_password.html', error=pw_error + '.', token_valid=True, token=token, user_id=user_id)
 
         user.set_password(password)
+        # A reset is how someone takes back a stolen account, so whoever is already in goes out.
+        user.sign_out_everywhere()
         user.password_reset_token = None
         user.password_reset_expires = None
         db.session.commit()
@@ -853,12 +855,24 @@ def setup_2fa_page():
 
 @auth_bp.route('/api/2fa/setup', methods=['POST'])
 @login_required
+@limiter.limit("10 per minute")
 def api_2fa_setup():
     """Generate 2FA secret and QR code."""
     from services.two_factor_service import two_factor_service
 
     if current_user.mfa_method == 'totp' and current_user.two_factor_enabled:
         return jsonify({'error': 'TOTP is already enabled'}), 400
+
+    # Replacing a working second factor needs the password, like turning it off does.
+    # Otherwise a borrowed session could install its own authenticator and backup codes.
+    # Single sign-on accounts have no password the user knows (see api_delete_account).
+    if current_user.has_mfa_enabled() and not current_user.sso_provider:
+        password = (request.get_json(silent=True) or {}).get('password')
+        if not password or not isinstance(password, str):
+            return jsonify({'error': 'Enter your password to change your sign-in method.',
+                            'password_required': True}), 403
+        if not current_user.check_password(password):
+            return jsonify({'error': 'Incorrect password', 'password_required': True}), 403
 
     secret = two_factor_service.generate_secret()
     qr_code = two_factor_service.generate_qr_code(secret, current_user.email)

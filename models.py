@@ -50,8 +50,11 @@ class User(UserMixin, db.Model):
     password_reset_token = db.Column(db.String(100), nullable=True)
     password_reset_expires = db.Column(db.DateTime, nullable=True)
 
+    # Raised by sign_out_everywhere(); part of every session and remember-me cookie
+    session_epoch = db.Column(db.Integer, default=0)
+
     # MFA reset
-    mfa_reset_token = db.Column(db.String(100), nullable=True)
+    mfa_reset_token =db.Column(db.String(100), nullable=True)
     mfa_reset_expires = db.Column(db.DateTime, nullable=True)
 
     # Guardrail violation tracking
@@ -100,6 +103,27 @@ class User(UserMixin, db.Model):
     def check_password(self, password):
         """Verify password against hash"""
         return bcrypt.checkpw(password.encode('utf-8'), self.password_hash.encode('utf-8'))
+
+    def get_id(self):
+        """Session identity: '<id>', or '<id>.<epoch>' once sessions have been revoked.
+
+        Epoch 0 keeps the plain id, so sessions made before this existed stay valid."""
+        return f'{self.id}.{self.session_epoch}' if self.session_epoch else str(self.id)
+
+    @classmethod
+    def from_session_id(cls, session_id):
+        """The user a session or remember-me cookie names, or None if it was revoked."""
+        user_id, _, epoch = str(session_id).partition('.')
+        try:
+            user_id, epoch = int(user_id), int(epoch or 0)
+        except ValueError:
+            return None
+        user = db.session.get(cls, user_id)
+        return user if user and (user.session_epoch or 0) == epoch else None
+
+    def sign_out_everywhere(self):
+        """Invalidate every existing session and remember-me cookie. Caller commits."""
+        self.session_epoch = (self.session_epoch or 0) + 1
 
     def get_avatar_initials(self):
         """Get user initials for avatar"""

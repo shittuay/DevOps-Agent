@@ -9,6 +9,11 @@ from api.v1 import api_v1_bp
 from services.api_key_service import require_api_key
 
 
+def _page_limit() -> int:
+    """?limit=, 1 to 200. A negative LIMIT is a database error on Postgres."""
+    return max(1, min(request.args.get('limit', 50, type=int), 200))
+
+
 @api_v1_bp.route('/resources', methods=['GET'])
 @require_api_key(scope='read')
 def list_resources():
@@ -27,8 +32,8 @@ def list_resources():
     from models import InfrastructureResource
 
     user_id = g.api_user.id
-    limit = min(request.args.get('limit', 50, type=int), 200)
-    offset = request.args.get('offset', 0, type=int)
+    limit = _page_limit()
+    offset = max(0, request.args.get('offset', 0, type=int))
 
     query = InfrastructureResource.query.filter_by(user_id=user_id)
 
@@ -174,7 +179,7 @@ def list_resource_alerts():
     from models import Alert
 
     user_id = g.api_user.id
-    limit = min(request.args.get('limit', 50, type=int), 200)
+    limit = _page_limit()
 
     query = Alert.query.filter_by(user_id=user_id)
 
@@ -212,7 +217,7 @@ def list_security_findings():
     from models import SecurityFinding
 
     user_id = g.api_user.id
-    limit = min(request.args.get('limit', 50, type=int), 200)
+    limit = _page_limit()
 
     query = SecurityFinding.query.filter_by(user_id=user_id)
 

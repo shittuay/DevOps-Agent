@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 # Example: doa_live_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6
 KEY_PREFIX = "doa"
 KEY_LENGTH = 32  # Random part length in hex (16 bytes = 32 hex chars)
+_ROTATED_SUFFIX = ' (rotated)'
 
 
 class APIKeyService:
@@ -75,7 +76,8 @@ class APIKeyService:
 
     def create_key(self, user_id: int, name: str, scopes: List[str] = None,
                    expires_days: int = None, allowed_ips: List[str] = None,
-                   rate_limit: int = 1000) -> Tuple[object, str]:
+                   rate_limit: int = 1000,
+                   expires_at: Optional[datetime] = None) -> Tuple[object, str]:
         """
         Create a new API key for a user.
 
@@ -85,7 +87,8 @@ class APIKeyService:
             scopes: List of permission scopes
             expires_days: Days until expiration (None = no expiration)
             allowed_ips: List of allowed IP addresses
-            rate_limit: Requests per hour limit
+            rate_limit: Requests per day limit
+            expires_at: Exact expiry, used when expires_days is not given
 
         Returns:
             Tuple of (APIKey model, plain text key)
@@ -96,7 +99,6 @@ class APIKeyService:
         key = self.generate_key()
 
         # Calculate expiration
-        expires_at = None
         if expires_days:
             expires_at = utcnow() + timedelta(days=expires_days)
 
@@ -223,6 +225,9 @@ class APIKeyService:
         """
         Rotate an API key (revoke old, create new with same settings).
 
+        The new key keeps the old one's expiry date: rotating must not turn a
+        key that was going to expire into one that never does.
+
         Args:
             key_id: API key ID to rotate
             user_id: Owner user ID
@@ -235,14 +240,20 @@ class APIKeyService:
         old_key = APIKey.query.filter_by(id=key_id, user_id=user_id, is_active=True).first()
         if not old_key:
             return None, "API key not found"
+        if old_key.expires_at and old_key.expires_at < utcnow():
+            return None, "API key has expired. Create a new one instead."
+
+        # The name column holds 100 characters; don't stack suffixes on each rotation.
+        base_name = old_key.name.removesuffix(_ROTATED_SUFFIX)[:100 - len(_ROTATED_SUFFIX)]
 
         # Create new key with same settings
         new_api_key, new_key = self.create_key(
             user_id=user_id,
-            name=f"{old_key.name} (rotated)",
+            name=base_name + _ROTATED_SUFFIX,
             scopes=old_key.scopes,
             allowed_ips=old_key.allowed_ips,
-            rate_limit=old_key.rate_limit
+            rate_limit=old_key.rate_limit,
+            expires_at=old_key.expires_at
         )
 
         # Revoke old key
@@ -424,46 +435,6 @@ def require_api_key(scope: str = None):
             from models import User
             g.api_key = key_obj
             g.api_user = User.query.get(key_obj.user_id)
-
-            return f(*args, **kwargs)
-        return decorated_function
-    return decorator
-
-
-def optional_api_key():
-    """
-    Decorator for routes that accept but don't require API key.
-
-    Sets g.api_key and g.api_user if valid key provided, otherwise None.
-    """
-    def decorator(f):
-        @wraps(f)
-        def decorated_function(*args, **kwargs):
-            g.api_key = None
-            g.api_user = None
-
-            # Get API key from header
-            auth_header = request.headers.get('Authorization', '')
-            api_key = None
-
-            if auth_header.startswith('Bearer '):
-                api_key = auth_header[7:]
-            elif auth_header.startswith('Api-Key '):
-                api_key = auth_header[8:]
-
-            if not api_key:
-                api_key = request.headers.get('X-API-Key')
-
-            if api_key:
-                ip_address = client_ip()
-                is_valid, key_obj, _ = api_key_service.validate_key(
-                    api_key, ip_address=ip_address
-                )
-
-                if is_valid:
-                    from models import User
-                    g.api_key = key_obj
-                    g.api_user = User.query.get(key_obj.user_id)
 
             return f(*args, **kwargs)
         return decorated_function

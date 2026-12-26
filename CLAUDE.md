@@ -2527,6 +2527,26 @@ Noted, not changed: `_eks_connection`'s 10-minute token cache is keyed by (user,
 after a user reconnects a *different* AWS account the old account's cluster stays reachable until it
 expires.
 
+2026-12-26 scheduled review: **a password reset signs out every existing session.** Sessions and
+the 30-day remember-me cookie named only the user id, so whoever had taken over an account stayed in
+after its owner reset the password. `User.session_epoch` is now part of `User.get_id()`
+(`'<id>'` at epoch 0, so current sessions survive the deploy; `'<id>.<epoch>'` after), the user
+loader is `User.from_session_id()`, and `reset_password()` calls `User.sign_out_everywhere()`. **Any
+new flow that recovers or takes back an account must call it too.** API keys are not touched by a
+reset. **Replacing a second factor needs the password:** `/api/2fa/setup` let any signed-in session
+swap email codes for its own authenticator app and get fresh backup codes, though turning 2FA off
+asked for the password. SSO accounts are exempt (they have no known password).
+**New users can resend the setup code:** `auth.api_mfa_resend_setup_code` was missing from
+`_2FA_EXEMPT_ROUTES` and `_EMAIL_VERIFY_EXEMPT_ROUTES`, so Resend answered 403 for everyone setting up
+2FA for the first time. Both hooks are off under `TESTING`; **a new endpoint used before 2FA setup is
+finished goes in both sets, tested with `TESTING` off.** Rotating an API key keeps its expiry (it used
+to become permanent). Budget thresholds must be finite and positive on create and update (`nan` was
+accepted). Removed dead duplicates: `TwoFactorMixin`, `APIGatewayService.rotate_api_key` (it dropped
+the IP allow-list), `optional_api_key`. Guard: `tests/test_review_2026_12_26.py`.
+Noted, not changed: `/api/admin/add-credits` is gated on a hardcoded owner email instead of the admin
+role; `download_storage` is per-process, so a chat download link 404s when another of the three
+gunicorn workers answers it.
+
 2026-12-14 scheduled review: **deleting an ARN-keyed resource now removes it from the inventory.**
 The sync stores ARNs for Lambda, DynamoDB, SQS and ElastiCache, but their delete tools take a
 name, table name, queue URL or cluster id, so `_purge_synced_resource()`'s exact match never found
