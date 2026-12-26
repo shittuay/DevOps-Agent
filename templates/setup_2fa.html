@@ -515,6 +515,15 @@
 
                 <div id="step1Error" class="alert alert-error hidden"></div>
 
+                <!-- Shown only when replacing a method that is already on -->
+                <form id="totpPasswordForm" class="hidden" onsubmit="startTotpSetup(); return false;">
+                    <div class="form-group">
+                        <label for="totpPassword">Your password</label>
+                        <input type="password" id="totpPassword" autocomplete="current-password" />
+                    </div>
+                    <button type="submit" class="btn-primary">Show QR code</button>
+                </form>
+
                 <div style="margin-top:24px;">
                     <button class="btn-primary" id="continueBtn" onclick="showStep2()" disabled>
                         Continue to Verification
@@ -742,10 +751,26 @@
 
         // --- TOTP Setup (existing flow) ---
         function startTotpSetup() {
-            fetch('/api/2fa/setup', { method: 'POST' })
+            const passwordForm = document.getElementById('totpPasswordForm');
+            const passwordInput = document.getElementById('totpPassword');
+            hideError('step1Error');
+            passwordForm.classList.add('hidden');
+            document.getElementById('qrLoading').classList.remove('hidden');
+            fetch('/api/2fa/setup', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ password: passwordInput.value })
+            })
                 .then(r => r.json())
                 .then(data => {
-                    if (data.success) {
+                    if (data.password_required) {
+                        document.getElementById('qrLoading').classList.add('hidden');
+                        passwordForm.classList.remove('hidden');
+                        showError('step1Error', data.error);
+                        passwordInput.value = '';
+                        passwordInput.focus();
+                    } else if (data.success) {
+                        passwordInput.value = '';
                         secretKey = data.secret;
                         document.getElementById('qrImage').src = data.qr_code;
                         document.getElementById('secretKey').textContent = data.secret;

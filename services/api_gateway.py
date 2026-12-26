@@ -152,28 +152,6 @@ class APIGatewayService:
             return True
         return False
 
-    def rotate_api_key(self, key_id: int, user_id: Optional[int] = None) -> Optional[tuple]:
-        """Rotate an API key (create new, revoke old).
-
-        When user_id is given, only the owner may rotate the key.
-        """
-        old_key = self.get_api_key(key_id, user_id=user_id)
-        if not old_key:
-            return None
-
-        # Create new key with same settings
-        new_key, plain_key = self.create_api_key(
-            old_key.user_id,
-            f"{old_key.name} (rotated)",
-            old_key.scopes or ['read']
-        )
-        new_key.rate_limit = old_key.rate_limit
-
-        # Revoke old key (scoped to the owner — revoke_api_key requires user_id)
-        self.revoke_api_key(key_id, old_key.user_id)
-
-        return new_key, plain_key
-
     # Authentication & Authorization
 
     def authenticate_request(self) -> tuple:

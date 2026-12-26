@@ -68,6 +68,7 @@ from datetime import datetime, timedelta
 import secrets
 import hashlib
 import logging
+import math
 import re
 from email_validator import validate_email, EmailNotValidError
 from services.email_service import email_service
@@ -347,7 +348,7 @@ login_manager.login_message = 'Please log in to access this page.'
 
 @login_manager.user_loader
 def load_user(user_id):
-    return User.query.get(int(user_id))
+    return User.from_session_id(user_id)
 
 # Register blueprints
 from routes.auth import auth_bp
@@ -702,8 +703,8 @@ _2FA_EXEMPT_ROUTES = {
     'auth.api_2fa_setup', 'auth.api_2fa_verify_setup', 'page_not_found', 'handle_exception',
     'ensure_clean_transaction', 'onboarding_page', 'complete_onboarding',
     'update_onboarding_step',
-    'auth.api_mfa_set_method', 'auth.api_mfa_verify_method', 'auth.api_mfa_phone_add',
-    'auth.api_mfa_phone_verify', 'auth.api_2fa_resend_otp',
+    'auth.api_mfa_set_method', 'auth.api_mfa_verify_method', 'auth.api_mfa_resend_setup_code',
+    'auth.api_2fa_resend_otp',
     # Email verification routes must also be exempt — otherwise new users loop between
     # "setup 2FA" and "verify email" before they can do either
     'auth.verify_email', 'auth.resend_verification',
@@ -768,8 +769,8 @@ _EMAIL_VERIFY_EXEMPT_ROUTES = {
     # 2FA setup routes must also be exempt — otherwise new users loop between
     # "verify email" and "setup 2FA" before they can do either
     'auth.setup_2fa_page', 'auth.verify_2fa', 'auth.api_2fa_setup', 'auth.api_2fa_verify_setup',
-    'auth.api_mfa_set_method', 'auth.api_mfa_verify_method', 'auth.api_mfa_phone_add',
-    'auth.api_mfa_phone_verify', 'auth.api_2fa_resend_otp',
+    'auth.api_mfa_set_method', 'auth.api_mfa_verify_method', 'auth.api_mfa_resend_setup_code',
+    'auth.api_2fa_resend_otp',
 }
 
 @app.before_request
@@ -2595,6 +2596,18 @@ def test_notification_channel(channel_id):
         return jsonify({'success': False, 'error': str(e)})
 
 
+def _positive_amount(value):
+    """A usable budget threshold, or None. float() also accepts 'nan' and 'inf', which
+    never compare as over budget and make the JSON response unreadable to browsers."""
+    if isinstance(value, bool):
+        return None
+    try:
+        amount = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return amount if math.isfinite(amount) and amount > 0 else None
+
+
 @app.route('/api/budget-alerts', methods=['GET', 'POST'])
 @login_required
 def budget_alerts():
@@ -2607,13 +2620,10 @@ def budget_alerts():
 
     data = request.get_json(silent=True) or {}
     name = str(data.get('name') or '').strip()[:100]
-    try:
-        threshold = float(data.get('threshold_amount', 0))
-    except (TypeError, ValueError):
-        threshold = 0
+    threshold = _positive_amount(data.get('threshold_amount'))
     period = data.get('period', 'monthly')
 
-    if not name or threshold <= 0:
+    if not name or threshold is None:
         return jsonify({'error': 'Name and positive threshold amount are required'}), 400
     if period not in ('monthly', 'weekly', 'daily'):
         return jsonify({'error': 'Period must be monthly, weekly or daily'}), 400
@@ -2644,13 +2654,25 @@ def manage_budget_alert(alert_id):
         db.session.commit()
         return jsonify({'success': True})
 
-    data = request.get_json()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Send a JSON object'}), 400
+    # Validate everything before changing anything (same rules as creating one).
+    changes = {}
     if 'is_active' in data:
-        alert.is_active = data['is_active']
+        if not isinstance(data['is_active'], bool):
+            return jsonify({'error': 'is_active must be true or false'}), 400
+        changes['is_active'] = data['is_active']
     if 'threshold_amount' in data:
-        alert.threshold_amount = data['threshold_amount']
+        changes['threshold_amount'] = _positive_amount(data['threshold_amount'])
+        if changes['threshold_amount'] is None:
+            return jsonify({'error': 'Threshold must be a positive amount'}), 400
     if 'name' in data:
-        alert.name = data['name']
+        changes['name'] = str(data['name'] or '').strip()[:100]
+        if not changes['name']:
+            return jsonify({'error': 'Name is required'}), 400
+    for field, value in changes.items():
+        setattr(alert, field, value)
 
     db.session.commit()
     return jsonify({'success': True, 'alert': alert.to_dict()})
@@ -4326,7 +4348,7 @@ def get_resource_utilization(resource_db_id):
     try:
         from services.cost_explorer import get_instance_utilization, get_rds_utilization
 
-        days = request.args.get('days', 14, type=int)
+        days = max(1, min(request.args.get('days', 14, type=int), 90))
 
         if resource.resource_type == 'ec2':
             data = get_instance_utilization(current_user.id, resource.resource_id, days=days)

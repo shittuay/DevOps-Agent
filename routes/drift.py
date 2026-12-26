@@ -136,7 +136,7 @@ def api_capture_baselines():
 def api_list_reports():
     """API: List drift reports."""
     service = get_drift_service()
-    limit = request.args.get('limit', 10, type=int)
+    limit = max(1, min(request.args.get('limit', 10, type=int), 100))
 
     reports = service.get_recent_reports(current_user.id, limit=limit)
 

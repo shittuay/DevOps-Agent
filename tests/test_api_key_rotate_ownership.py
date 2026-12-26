@@ -1,10 +1,9 @@
-"""Regression: rotate_api_key must enforce ownership (same IDOR class as the
-webhook delete/toggle/test bug) and must not crash calling the owner-scoped
-revoke_api_key.
+"""Regression: rotating an API key must enforce ownership (same IDOR class as the
+webhook delete/toggle/test bug) and revoke the old key.
 """
 import pytest
 
-from services.api_gateway import APIGatewayService
+from services.api_key_service import api_key_service
 
 
 @pytest.fixture(autouse=True)
@@ -20,22 +19,21 @@ def _cleanup(app):
 
 
 def test_rotate_rejects_non_owner(app, db_session):
-    svc = APIGatewayService()
-    _key, _plain = svc.create_api_key(user_id=1, name='k', scopes=['read'])
+    from models import APIKey
+    key, _plain = api_key_service.create_key(user_id=1, name='k', scopes=['read'])
     # A different user may not rotate it.
-    assert svc.rotate_api_key(_key.id, user_id=2) is None
+    assert api_key_service.rotate_key(key.id, user_id=2)[0] is None
+    assert db_session.get(APIKey, key.id).is_active is True
 
 
 def test_rotate_owner_succeeds_and_revokes_old(app, db_session):
     from models import APIKey
-    svc = APIGatewayService()
-    old, _plain = svc.create_api_key(user_id=1, name='k', scopes=['read'])
+    old, _plain = api_key_service.create_key(user_id=1, name='k', scopes=['read'])
     old_id = old.id
 
-    result = svc.rotate_api_key(old_id, user_id=1)
-    assert result is not None            # did not crash on the revoke call
-    new_key, plain = result
+    new_key, plain = api_key_service.rotate_key(old_id, user_id=1)
+    assert new_key is not None and plain
     assert new_key.user_id == 1
     # Old key is revoked, new key is active.
-    assert APIKey.query.get(old_id).is_active is False
+    assert db_session.get(APIKey, old_id).is_active is False
     assert new_key.is_active is True
