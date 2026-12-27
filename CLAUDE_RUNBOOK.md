@@ -4530,3 +4530,15 @@ set and `run_started_at` null now get "it hasn't started yet; nothing has been c
 The in-app + push code it shared in copy with `_notify_finished` is now `_notify_users()`.
 Guard: `tests/test_stuck_approval_alert.py::test_queued_run_not_yet_started_is_not_called_cut_off`.
 
+## 2026-12-27: A Google Cloud key could point the server at internal addresses
+
+**Found by:** scheduled code review; reproduced against a local listener.
+
+**Symptom:** saving a service-account key with `"token_uri": "http://127.0.0.1:<port>/..."` made the
+server POST there, and Settings answered `Invalid GCP credentials: <response body>`. Any signed-in
+account could do it, including to the server's own localhost and local network. The SSRF check in
+`check_security_invariants.py` can't see it: the request is made inside google-auth.
+
+**Fix:** `google_service_account_info()` replaces `token_uri` and `universe_domain` with Google's
+values on save and on every load. The save path also no longer writes the plaintext key to a temp
+file. Guard: `tests/test_review_2026_12_27.py`.

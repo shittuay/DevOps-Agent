@@ -2513,6 +2513,24 @@ submit only stops edited questions, not a learner reading the answers; passing o
 module complete. `_quiz_cache` is per-process and unbounded by module count (fine: the curriculum
 is fixed).
 
+2026-12-27 scheduled review: **a user's Google Cloud key can't choose which host this server calls.**
+google-auth POSTs to the `token_uri` inside a service-account key and puts the reply in its error
+text, and Settings showed that text, so any signed-in user could make the server call an internal
+address and read the answer (reproduced). `credential_service.google_service_account_info()` pins
+`token_uri` and `universe_domain` to Google; it runs on save and in `get_user_gcp_credentials()`, so
+keys stored earlier are covered too. **Load a user's GCP key only through those functions**, never
+from `cred.get_credentials()`. **`create_security_group` (no confirmation) refuses internet-wide or
+unstated ingress sources**; it used to default to `0.0.0.0/0`. Public access goes through
+`authorize_security_group_ingress`, which asks. A rule that fails now removes the new group.
+`create_firewall_rule` (GCP) requires `source_ranges` for INGRESS instead of defaulting to everyone.
+**GCP tools wait for the operation** (`_finished()`, 60s) or say it is still in progress; firewall,
+snapshot, instance delete, Cloud SQL delete/restart and node-pool resize had said "Successfully" on
+acceptance. The CloudFormation fallback dropped `port` from security-group rules. Notification
+channels accept only slack/teams, and a Slack URL must be on `hooks.slack.com` itself. Guard:
+`tests/test_review_2026_12_27.py`. Noted, not changed: `/api/contact` sends an email per request with
+only the default 100/hour limit; most of `services/analytics_service.py`'s dashboard/widget methods and
+`cache_service.py`'s user/cloud helpers have no callers.
+
 2026-12-16 scheduled review: **Drift works for ordinary accounts.** Capture from AWS, Run
 Drift Scan, add/remove baseline and Terraform import (`routes/drift.py`) were `@approver_required`,
 the *platform* role only a platform admin can grant, so every customer got "Approver access

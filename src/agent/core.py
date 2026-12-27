@@ -1765,6 +1765,8 @@ class DevOpsAgent:
                 return result  # one per turn is enough
             if not self.config.get('iac_fallback.enabled', True):
                 return result
+            if result.get('error_code') == 'IngressRuleRefused':
+                return result  # refused on purpose; the same rule in a stack is no way round
             from services.iac_fallback import generate_cloudformation, is_supported
             if not is_supported(tool_name):
                 return result

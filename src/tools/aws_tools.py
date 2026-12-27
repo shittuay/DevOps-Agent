@@ -1,5 +1,6 @@
 """AWS tools for DevOps Agent."""
 import boto3
+import ipaddress
 import json
 from botocore.exceptions import ClientError, NoCredentialsError
 from typing import Dict, Any, List, Optional
@@ -3329,6 +3330,26 @@ def delete_rds_instance(
         return {'success': False, 'error': str(e)}
 
 
+def _public_ingress_problem(rules: List[Dict[str, Any]]) -> Optional[str]:
+    """Why these create_security_group rules can't be used, or None.
+
+    create_security_group runs without confirmation, so it must not open a port to the
+    internet; authorize_security_group_ingress asks first.
+    """
+    for rule in rules:
+        cidr = rule.get('cidr') if isinstance(rule, dict) else None
+        if not cidr:
+            return 'Each ingress rule needs a "cidr": the address range allowed in, e.g. 203.0.113.10/32.'
+        try:
+            network = ipaddress.ip_network(str(cidr).strip(), strict=False)
+        except ValueError:
+            return f'"{cidr}" is not a valid CIDR range.'
+        if network.prefixlen < 8:
+            return (f'{cidr} would open the port to the internet. Create the group without that rule, '
+                    'then add it with authorize_security_group_ingress, which asks the user to confirm.')
+    return None
+
+
 def create_security_group(
     group_name: str,
     description: str,
@@ -3343,12 +3364,17 @@ def create_security_group(
         group_name: Name of the security group
         description: Description of the security group
         vpc_id: VPC ID (required for VPC security groups)
-        ingress_rules: List of ingress rules [{'protocol': 'tcp', 'port': 80, 'cidr': '0.0.0.0/0'}]
+        ingress_rules: List of ingress rules [{'protocol': 'tcp', 'port': 80, 'cidr': '203.0.113.10/32'}].
+            Internet-wide ranges are refused; add those with authorize_security_group_ingress.
         region: AWS region
 
     Returns:
         Dictionary with created security group information
     """
+    problem = _public_ingress_problem(ingress_rules or [])
+    if problem:
+        return {'success': False, 'error': problem, 'error_code': 'IngressRuleRefused'}
+
     try:
         ec2 = _get_boto_client('ec2', region)
 
@@ -3365,15 +3391,22 @@ def create_security_group(
         group_id = response['GroupId']
 
         # Add ingress rules if provided
-        if ingress_rules:
-            for rule in ingress_rules:
+        try:
+            for rule in ingress_rules or []:
                 ec2.authorize_security_group_ingress(
                     GroupId=group_id,
                     IpProtocol=rule.get('protocol', 'tcp'),
                     FromPort=rule.get('port', 80),
                     ToPort=rule.get('port', 80),
-                    CidrIp=rule.get('cidr', '0.0.0.0/0')
+                    CidrIp=rule['cidr']
                 )
+        except Exception:
+            # Reported as a failed create, so don't leave the half-configured group behind.
+            try:
+                ec2.delete_security_group(GroupId=group_id)
+            except Exception as cleanup_error:
+                logger.warning(f"Could not remove security group {group_id}: {cleanup_error}")
+            raise
 
         return {
             'success': True,
@@ -14409,8 +14442,9 @@ def get_tools() -> List[Dict[str, Any]]:
                             'properties': {
                                 'protocol': {'type': 'string', 'description': 'Protocol (tcp, udp, icmp)', 'default': 'tcp'},
                                 'port': {'type': 'integer', 'description': 'Port number', 'default': 80},
-                                'cidr': {'type': 'string', 'description': 'CIDR block (default: 0.0.0.0/0)', 'default': '0.0.0.0/0'}
-                            }
+                                'cidr': {'type': 'string', 'description': 'Address range allowed in, e.g. 203.0.113.10/32. Internet-wide ranges are refused.'}
+                            },
+                            'required': ['cidr']
                         }
                     },
                     'region': {

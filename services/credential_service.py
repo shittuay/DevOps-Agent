@@ -98,6 +98,24 @@ def get_user_azure_credentials(user_id: int) -> Optional[Dict[str, str]]:
     }
 
 
+def google_service_account_info(raw: Any) -> Dict[str, Any]:
+    """Parse a user's service-account key and pin the hosts google-auth will call.
+
+    google-auth POSTs to whatever ``token_uri`` the key file names and puts the reply in its
+    error text, so an unpinned key let any user make this server call an internal address and
+    read the answer. ``universe_domain`` picks the API hosts the same way. Real Google Cloud
+    keys always carry these two values. Every load of a user's key must go through here.
+
+    Raises ValueError if ``raw`` is not a service-account key.
+    """
+    info = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(info, dict) or info.get('type') != 'service_account':
+        raise ValueError('Not a service account key')
+    return {**info,
+            'token_uri': 'https://oauth2.googleapis.com/token',
+            'universe_domain': 'googleapis.com'}
+
+
 def get_user_gcp_credentials(user_id: int) -> Optional[Dict[str, Any]]:
     """
     Get GCP credentials for a specific user.
@@ -123,9 +141,15 @@ def get_user_gcp_credentials(user_id: int) -> Optional[Dict[str, Any]]:
     if not credentials.get('project_id') or not credentials.get('service_account_json'):
         return None
 
+    try:
+        service_account_info = google_service_account_info(credentials['service_account_json'])
+    except ValueError:
+        logger.warning("Stored GCP key for user %s is not a service account key", user_id)
+        return None
+
     return {
         'project_id': credentials.get('project_id'),
-        'service_account_json': credentials.get('service_account_json'),
+        'service_account_json': service_account_info,
         'region': cred.default_region or credentials.get('region', 'us-central1'),
         'zone': cred.default_zone or credentials.get('zone', 'us-central1-a')
     }
@@ -348,14 +372,10 @@ def get_user_gcp_credentials_file(user_id: int) -> Tuple[str, str, str, str]:
     # Write service account JSON to a temporary file
     # This file should be cleaned up after use
     try:
-        service_account = creds['service_account_json']
-        if isinstance(service_account, str):
-            service_account = json.loads(service_account)
-
         # Create a temporary file with the service account JSON
         fd, temp_path = tempfile.mkstemp(suffix='.json', prefix='gcp_creds_')
         with os.fdopen(fd, 'w') as f:
-            json.dump(service_account, f)
+            json.dump(creds['service_account_json'], f)
 
         return temp_path, creds['project_id'], creds['region'], creds['zone']
     except Exception as e:
@@ -598,29 +618,20 @@ def save_user_gcp_credentials(
 
     # Validate JSON format
     try:
-        sa_json = json.loads(service_account_json) if isinstance(service_account_json, str) else service_account_json
-        if 'type' not in sa_json or sa_json.get('type') != 'service_account':
-            return False, "Invalid service account JSON format"
+        sa_json = google_service_account_info(service_account_json)
     except json.JSONDecodeError:
         return False, "Invalid JSON format for service account"
+    except ValueError:
+        return False, "Invalid service account JSON format"
 
     try:
-        # Test credentials by creating a temporary file and validating
-        fd, temp_path = tempfile.mkstemp(suffix='.json')
-        try:
-            with os.fdopen(fd, 'w') as f:
-                json.dump(sa_json, f)
+        from google.cloud import storage
+        from google.oauth2 import service_account
 
-            # Set credentials and test
-            from google.cloud import storage
-            from google.oauth2 import service_account
-
-            credentials = service_account.Credentials.from_service_account_file(temp_path)
-            client = storage.Client(project=project_id, credentials=credentials)
-            # Try to list buckets to verify credentials
-            list(client.list_buckets(max_results=1))
-        finally:
-            os.unlink(temp_path)
+        credentials = service_account.Credentials.from_service_account_info(sa_json)
+        client = storage.Client(project=project_id, credentials=credentials)
+        # Try to list buckets to verify credentials
+        list(client.list_buckets(max_results=1))
     except Exception as e:
         return False, f"Invalid GCP credentials: {str(e)}"
 

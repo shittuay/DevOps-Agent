@@ -1,4 +1,5 @@
 """Google Cloud Platform tools for DevOps Agent."""
+import concurrent.futures
 import os
 import threading
 from typing import Dict, Any, List, Optional
@@ -796,6 +797,27 @@ def create_cloud_sql_instance(
         return {'success': False, 'error': str(e)}
 
 
+def _finished(operation, timeout: int = 60) -> bool:
+    """Wait for a Compute Engine operation. False if it is still running after ``timeout``.
+
+    The API accepts a request before doing it, so "accepted" is not success: a failed
+    operation raises here, and the tool reports the error.
+    """
+    try:
+        operation.result(timeout=timeout)
+        return True
+    except concurrent.futures.TimeoutError:
+        return False
+
+
+def _outcome(finished: bool, done: str, started: str) -> Dict[str, Any]:
+    """The status/message pair for an operation that may still be running."""
+    if finished:
+        return {'status': 'done', 'message': f'Successfully {done}'}
+    return {'status': 'in_progress',
+            'message': f'Google Cloud is still working: {started}. Check again before relying on it.'}
+
+
 def delete_compute_instance(
     instance_name: str,
     zone: str,
@@ -830,7 +852,8 @@ def delete_compute_instance(
             'zone': zone,
             'project': proj_id,
             'operation': operation.name,
-            'message': f'Successfully deleted instance {instance_name}'
+            **_outcome(_finished(operation), f'deleted instance {instance_name}',
+                       f'deletion of instance {instance_name} has started')
         }
     except Exception as e:
         logger.error(f"Error deleting GCE instance: {str(e)}")
@@ -1229,7 +1252,7 @@ def delete_cloud_sql_instance(instance_name: str, project_id: Optional[str] = No
         sqladmin.instances().delete(project=proj_id, instance=instance_name).execute()
         return {
             'success': True, 'instance_name': instance_name, 'project': proj_id,
-            'message': f'Successfully deleted Cloud SQL instance {instance_name}'
+            **_outcome(False, '', f'deletion of Cloud SQL instance {instance_name} has started')
         }
     except Exception as e:
         logger.error(f"Error deleting Cloud SQL instance: {str(e)}")
@@ -1244,7 +1267,7 @@ def restart_cloud_sql_instance(instance_name: str, project_id: Optional[str] = N
         sqladmin.instances().restart(project=proj_id, instance=instance_name).execute()
         return {
             'success': True, 'instance_name': instance_name, 'project': proj_id,
-            'message': f'Successfully restarted Cloud SQL instance {instance_name}'
+            **_outcome(False, '', f'restart of Cloud SQL instance {instance_name} has started')
         }
     except Exception as e:
         logger.error(f"Error restarting Cloud SQL instance: {str(e)}")
@@ -1514,7 +1537,7 @@ def resize_gke_cluster(
             'success': True, 'cluster': cluster_name, 'node_pool': node_pool_name,
             'node_count': node_count, 'zone': zone, 'project': proj_id,
             'operation': operation.name,
-            'message': f'Successfully resized {node_pool_name} to {node_count} nodes'
+            **_outcome(False, '', f'resize of {node_pool_name} to {node_count} nodes has started')
         }
     except Exception as e:
         logger.error(f"Error resizing GKE cluster: {str(e)}")
@@ -1589,6 +1612,11 @@ def create_firewall_rule(
     project_id: Optional[str] = None
 ) -> Dict[str, Any]:
     """Create a GCP VPC firewall rule."""
+    if direction == 'INGRESS' and not source_ranges:
+        # Not defaulted to 0.0.0.0/0: the confirmation card only shows what was passed, so the
+        # user would approve an internet-wide rule without being told.
+        return {'success': False, 'error': 'source_ranges is required for an INGRESS rule: say which '
+                                           'addresses may connect, e.g. ["203.0.113.10/32"].'}
     try:
         from google.cloud import compute_v1
 
@@ -1601,7 +1629,7 @@ def create_firewall_rule(
             direction=direction,
             priority=priority,
             allowed=[compute_v1.Allowed(I_p_protocol=protocol, ports=ports or ['80'])],
-            source_ranges=source_ranges or ['0.0.0.0/0'],
+            source_ranges=source_ranges or [],
             target_tags=target_tags or [],
         )
 
@@ -1610,7 +1638,8 @@ def create_firewall_rule(
             'success': True, 'rule_name': rule_name, 'network': network,
             'direction': direction, 'protocol': protocol, 'ports': ports or ['80'],
             'project': proj_id,
-            'message': f'Successfully created firewall rule {rule_name}'
+            **_outcome(_finished(operation), f'created firewall rule {rule_name}',
+                       f'creation of firewall rule {rule_name} has started')
         }
     except Exception as e:
         logger.error(f"Error creating firewall rule: {str(e)}")
@@ -1627,7 +1656,8 @@ def delete_firewall_rule(rule_name: str, project_id: Optional[str] = None) -> Di
         operation = client.delete(project=proj_id, firewall=rule_name)
         return {
             'success': True, 'rule_name': rule_name, 'project': proj_id,
-            'message': f'Successfully deleted firewall rule {rule_name}'
+            **_outcome(_finished(operation), f'deleted firewall rule {rule_name}',
+                       f'deletion of firewall rule {rule_name} has started')
         }
     except Exception as e:
         logger.error(f"Error deleting firewall rule: {str(e)}")
@@ -1725,10 +1755,7 @@ def create_disk_snapshot(
         from google.cloud import compute_v1
 
         proj_id = _resolve_project_id(project_id)
-        # Resolve credentials once and reuse for both clients below.
-        creds_kwargs = _get_gcp_credentials_kwargs()
-        snapshots_client = compute_v1.SnapshotsClient(**creds_kwargs)
-        disks_client = compute_v1.DisksClient(**creds_kwargs)
+        snapshots_client = compute_v1.SnapshotsClient(**_get_gcp_credentials_kwargs())
 
         snapshot = compute_v1.Snapshot(
             name=snapshot_name,
@@ -1739,7 +1766,8 @@ def create_disk_snapshot(
         return {
             'success': True, 'snapshot_name': snapshot_name, 'disk_name': disk_name,
             'zone': zone, 'project': proj_id,
-            'message': f'Successfully created snapshot {snapshot_name} of disk {disk_name}'
+            **_outcome(_finished(operation), f'created snapshot {snapshot_name} of disk {disk_name}',
+                       f'snapshot {snapshot_name} of disk {disk_name} has started')
         }
     except Exception as e:
         logger.error(f"Error creating disk snapshot: {str(e)}")
@@ -1756,7 +1784,8 @@ def delete_disk_snapshot(snapshot_name: str, project_id: Optional[str] = None) -
         operation = client.delete(project=proj_id, snapshot=snapshot_name)
         return {
             'success': True, 'snapshot_name': snapshot_name, 'project': proj_id,
-            'message': f'Successfully deleted snapshot {snapshot_name}'
+            **_outcome(_finished(operation), f'deleted snapshot {snapshot_name}',
+                       f'deletion of snapshot {snapshot_name} has started')
         }
     except Exception as e:
         logger.error(f"Error deleting disk snapshot: {str(e)}")
@@ -2337,7 +2366,7 @@ def get_tools() -> List[Dict[str, Any]]:
                     'priority': {'type': 'integer', 'description': 'Priority (0-65535, lower = higher)', 'default': 1000},
                     'protocol': {'type': 'string', 'description': 'Protocol (tcp, udp, icmp)', 'default': 'tcp'},
                     'ports': {'type': 'array', 'items': {'type': 'string'}, 'description': 'Ports to allow (e.g., ["80", "443"])'},
-                    'source_ranges': {'type': 'array', 'items': {'type': 'string'}, 'description': 'Source IP ranges (e.g., ["0.0.0.0/0"])'},
+                    'source_ranges': {'type': 'array', 'items': {'type': 'string'}, 'description': 'Source IP ranges allowed in, e.g. ["203.0.113.10/32"]. Required for INGRESS.'},
                     'target_tags': {'type': 'array', 'items': {'type': 'string'}, 'description': 'Target instance tags'},
                     'project_id': {'type': 'string', 'description': 'GCP project ID (optional)'}
                 },

@@ -3,6 +3,7 @@ from flask import Blueprint, jsonify, request
 from flask_login import current_user, login_required
 
 from extensions import limiter, security_logger
+from src.utils.client_ip import client_ip
 from src.utils.timeutils import utcnow
 
 push_bp = Blueprint('push', __name__)
@@ -44,7 +45,7 @@ def register_device():
     elif device.user_id != current_user.id:
         security_logger.warning(
             f"Push token moved from user {device.user_id} to user {current_user.id} "
-            f"(ip {request.remote_addr}, token ...{token[-6:]})")
+            f"(ip {client_ip()}, token ...{token[-6:]})")
     device.user_id = current_user.id
     device.environment = environment
     device.platform = 'ios'

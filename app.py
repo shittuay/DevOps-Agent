@@ -2241,28 +2241,18 @@ def test_azure_connection():
 @login_required
 def test_gcp_connection():
     """Test GCP connection using saved credentials."""
-    from models import UserCloudCredential
-    cred = UserCloudCredential.query.filter_by(
-        user_id=current_user.id,
-        cloud_provider='gcp'
-    ).first()
-    if not cred or not cred.is_active:
+    from services.credential_service import get_user_gcp_credentials
+    creds = get_user_gcp_credentials(current_user.id)
+    if not creds:
         return jsonify({'success': False, 'error': 'No GCP credentials configured'})
     try:
-        creds = cred.get_credentials()
-        import json
         from google.oauth2 import service_account
         from googleapiclient.discovery import build
-        credentials_json = creds.get('service_account_json', '')
-        if isinstance(credentials_json, str):
-            sa_info = json.loads(credentials_json)
-        else:
-            sa_info = credentials_json
         google_creds = service_account.Credentials.from_service_account_info(
-            sa_info,
+            creds['service_account_json'],
             scopes=['https://www.googleapis.com/auth/cloud-platform']
         )
-        project_id = creds.get('project_id') or sa_info.get('project_id')
+        project_id = creds['project_id']
         service = build('cloudresourcemanager', 'v1', credentials=google_creds)
         service.projects().get(projectId=project_id).execute()
         return jsonify({'success': True, 'message': f'GCP credentials are valid (project: {project_id})'})
@@ -2444,12 +2434,15 @@ def get_cloud_credentials_status():
 
 def _validate_webhook_url(webhook_url: str, channel_type: str) -> str | None:
     """Return an error string if the URL fails SSRF/validation checks, else None."""
+    from urllib.parse import urlparse
     from src.utils.network_safety import assert_safe_external_webhook_url, UnsafeUrlError
 
-    if not webhook_url.startswith('https://'):
+    if channel_type not in ('slack', 'teams'):
+        return 'Channel type must be slack or teams'
+    if not isinstance(webhook_url, str) or not webhook_url.startswith('https://'):
         return 'Webhook URL must use HTTPS'
 
-    if channel_type == 'slack' and 'hooks.slack.com' not in webhook_url:
+    if channel_type == 'slack' and urlparse(webhook_url).hostname != 'hooks.slack.com':
         return (
             'Slack webhook URL must come from hooks.slack.com — '
             'go to your Slack workspace → Apps → Incoming Webhooks to generate one'
@@ -2473,10 +2466,10 @@ def notification_channels():
         channels = UserNotificationChannel.query.filter_by(user_id=current_user.id).all()
         return jsonify({'channels': [c.to_dict() for c in channels]})
 
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     channel_type = data.get('channel_type', 'slack')
-    name = data.get('name', '').strip()
-    webhook_url = data.get('webhook_url', '').strip()
+    name = str(data.get('name') or '').strip()[:100]
+    webhook_url = str(data.get('webhook_url') or '').strip()
 
     if not name or not webhook_url:
         return jsonify({'error': 'Name and webhook URL are required'}), 400

@@ -71,7 +71,7 @@ def _security_group(ti: dict):
         if not isinstance(r, dict):
             continue
         entry = {"IpProtocol": str(r.get("protocol", r.get("IpProtocol", "tcp")))}
-        for src, dst in (("from_port", "FromPort"), ("to_port", "ToPort"),
+        for src, dst in (("port", "FromPort"), ("port", "ToPort"), ("from_port", "FromPort"), ("to_port", "ToPort"),
                          ("FromPort", "FromPort"), ("ToPort", "ToPort")):
             if r.get(src) is not None:
                 entry[dst] = r[src]
