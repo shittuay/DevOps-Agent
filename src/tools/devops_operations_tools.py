@@ -8,7 +8,6 @@ Connects the AI chat to real backend services:
 """
 import threading
 from typing import Dict, Any, Optional, List
-from src.utils.timeutils import utcnow
 
 _user_context = threading.local()
 
@@ -133,35 +132,12 @@ def create_change_request(
     if err:
         return err
     try:
-        from models import db, InfrastructureChange
-        from routes.changes import classify_risk
-        from datetime import datetime
+        from routes.changes import new_change_request
 
-        change_details = {'resource_name': resource_name or ''}
-        risk_level = classify_risk(action_type, resource_type, change_details)
-        change_details['risk_level'] = risk_level
-
-        change = InfrastructureChange(
-            user_id=uid,
-            action_type=action_type,
-            resource_type=resource_type,
-            resource_id=resource_id,
-            resource_name=resource_name,
-            cloud_provider='aws',
-            title=title,
-            description=description,
-            change_details=change_details,
-            status='pending'
-        )
-
-        if risk_level == 'low':
-            change.status = 'approved'
-            change.approver_id = uid
-            change.approval_comment = 'Auto-approved: low risk'
-            change.approved_at = utcnow()
-
-        db.session.add(change)
-        db.session.commit()
+        change, risk_level = new_change_request(
+            uid, action_type=action_type, resource_type=resource_type, title=title,
+            resource_id=resource_id, resource_name=resource_name, description=description,
+            change_details={'resource_name': resource_name or ''})
 
         return {
             'success': True,

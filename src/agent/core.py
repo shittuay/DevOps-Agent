@@ -1275,7 +1275,9 @@ class DevOpsAgent:
         exact = InfrastructureResource.query.filter_by(
             user_id=user_id, resource_type=resource_type, resource_id=resource_id).all()
         if exact:
-            return exact
+            # An RDS identifier can exist in two regions; drop only the one deleted.
+            in_region = [r for r in exact if region and r.region == region]
+            return in_region if len(exact) > 1 and in_region else exact
         short = str(resource_id).rstrip('/').rsplit('/', 1)[-1]
         if not short:
             return []

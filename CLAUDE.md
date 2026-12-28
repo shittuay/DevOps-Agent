@@ -2297,6 +2297,14 @@ Step 8 done (agreed with the owner first):
   fetch their own unfiltered count (the Total card once showed the filtered list's size), and the
   empty Pending tab points to `/approvals`, where chat requests wait (`tests/test_changes_page_stats.py`). Guards:
   `tests/test_change_approvals_unified.py` and the updated org-scope tests.
+  **What a change request reports is what happened (2026-12-28, `routes/changes.py`).** Every request is
+  built by `new_change_request()` (page and agent tool), which judges risk on the synced name and the id
+  too, so a blank name can't auto-approve a production stop. A rollback that fails must **raise**: a
+  returned `status: 'failed'` was recorded as done and blocked a retry. `no_action`/`skipped` is never
+  `executed`. "Already deleted" needs an AWS not-found code (`_aws_says_gone`), not the words "not found".
+  Edit security-group rules one source at a time (`_single_rules`): AWS groups sources by port, so revoking
+  a whole permission removes unrelated ones. Viewers can't file, approve, run or roll back. Guard:
+  `tests/test_review_2026_12_28.py`.
 - **One developer API.** `/api-gateway/v1` serves everything `/api/v1` offered via
   `routes/api_gateway.V1_PARITY_ROUTES` (same handlers and `api_key_service.require_api_key`, so
   scopes, IP allow-lists and the daily limit behave identically; don't also wrap them in the

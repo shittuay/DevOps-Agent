@@ -10,35 +10,12 @@ Manages infrastructure change requests with risk-based approval routing:
 from flask import Blueprint, abort, request, jsonify, session
 from flask_login import login_required, current_user
 from models import db, InfrastructureChange, InfrastructureResource
-from services.rbac import require_permission, Permission, approver_required, user_is_admin, user_is_approver, user_active_org_ids
-from datetime import datetime
+from services.rbac import user_is_admin, user_active_org_ids, write_required
 import logging
+import re
 from src.utils.timeutils import utcnow
 
 logger = logging.getLogger(__name__)
-
-
-def _user_active_org_ids(user) -> set:
-    """Organization IDs the user is an active member of (any org role).
-
-    Used to scope non-admin approvers to their own organization(s) — changes
-    belonging to an organization the approver isn't a member of, or with no
-    organization at all (solo/non-team accounts), are outside their reach.
-    """
-    return user_active_org_ids(user.id)
-
-
-def _change_visible_to_approver(change, user) -> bool:
-    """Whether `change` belongs to an organization `user` is an active member of.
-
-    This is an org-membership check ONLY — it says nothing about role. Every
-    call site must pair it with its own role gate (e.g. `user_is_approver()`)
-    before treating a `True` result as "may approve/reject/execute"; a plain
-    'user'-role org member is just as "visible" here as an approver.
-    """
-    if change.organization_id is None:
-        return False
-    return change.organization_id in _user_active_org_ids(user)
 
 
 def _can_review(change, user) -> bool:
@@ -113,15 +90,12 @@ def classify_risk(action_type: str, resource_type: str, change_details: dict) ->
     base_risk = RISK_LEVELS.get(action_type, 'medium')
 
     # Escalate if resource name/tags indicate production
-    resource_name = change_details.get('resource_name', '').lower()
-    tags = change_details.get('tags', {})
-    env = tags.get('Environment', tags.get('env', '')).lower()
+    resource_name = str(change_details.get('resource_name') or '').lower()
+    tags = change_details.get('tags')
+    tags = tags if isinstance(tags, dict) else {}
+    env = str(tags.get('Environment', tags.get('env', '')) or '').lower()
 
-    is_production = (
-        'prod' in resource_name or
-        'production' in resource_name or
-        env in ('production', 'prod')
-    )
+    is_production = 'prod' in resource_name or env in ('production', 'prod')
 
     if is_production and resource_type in PRODUCTION_ESCALATION:
         if base_risk == 'low':
@@ -136,70 +110,104 @@ def classify_risk(action_type: str, resource_type: str, change_details: dict) ->
     return base_risk
 
 
+def new_change_request(user_id: int, *, action_type: str, resource_type: str, title: str,
+                       resource_id: str = None, resource_name: str = None,
+                       description: str = None, cloud_provider: str = 'aws',
+                       change_details: dict = None, organization_id: int = None):
+    """Build and save a change request. Returns (change, risk_level).
+
+    Shared by the Changes page and the agent's create_change_request tool. Risk is
+    judged on the resource's name in the synced inventory and its id as well as the
+    name the requester typed: with only the typed one, leaving it blank made a stop
+    of a production server "low risk", which is approved without anyone looking.
+    """
+    details = dict(change_details or {})
+    synced = None
+    if resource_id:
+        synced = InfrastructureResource.query.filter_by(
+            user_id=user_id, resource_id=resource_id).first()
+    if not details.get('region') and synced and synced.region not in (None, '', 'unknown'):
+        details['region'] = synced.region
+
+    names = [resource_name, details.get('resource_name'), resource_id,
+             synced.resource_name if synced else None]
+    risk_level = classify_risk(action_type, resource_type, {
+        **details, 'resource_name': ' '.join(str(n) for n in names if n)})
+    details['risk_level'] = risk_level
+
+    change = InfrastructureChange(
+        user_id=user_id,
+        organization_id=organization_id,
+        action_type=action_type,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        resource_name=resource_name,
+        cloud_provider=cloud_provider,
+        title=title,
+        description=description,
+        change_details=details,
+        status='pending',
+    )
+    if risk_level == 'low':
+        change.status = 'approved'
+        change.approver_id = user_id
+        change.approval_comment = 'Auto-approved: low risk'
+        change.approved_at = utcnow()
+
+    db.session.add(change)
+    db.session.commit()
+    return change, risk_level
+
+
 @changes_bp.route('', methods=['POST'])
 @login_required
+@write_required
 def create_change_request():
     """
     Create a new infrastructure change request.
 
     Low-risk changes are auto-approved. Higher risk requires approval.
     """
-    data = request.get_json()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({'error': 'A JSON object is required'}), 400
 
     required = ['action_type', 'resource_type', 'title']
     missing = [f for f in required if not data.get(f)]
     if missing:
         return jsonify({'error': f'Missing required fields: {", ".join(missing)}'}), 400
-
-    action_type = data['action_type']
-    resource_type = data['resource_type']
-    resource_id = data.get('resource_id')
-    change_details = data.get('change_details', {})
-
-    # Auto-populate region from the synced resource record if not explicitly provided
-    if not change_details.get('region') and resource_id:
-        from models import InfrastructureResource
-        res = InfrastructureResource.query.filter_by(
-            user_id=current_user.id,
-            resource_id=resource_id
-        ).first()
-        if res and res.region:
-            change_details['region'] = res.region
-
-    risk_level = classify_risk(action_type, resource_type, change_details)
-    change_details['risk_level'] = risk_level
+    text_fields = required + ['resource_id', 'resource_name', 'description', 'cloud_provider']
+    not_text = [f for f in text_fields if data.get(f) is not None and not isinstance(data[f], str)]
+    if not_text:
+        return jsonify({'error': f'These fields must be text: {", ".join(not_text)}'}), 400
+    limits = {'action_type': 50, 'resource_type': 50, 'cloud_provider': 20,
+              'title': 200, 'resource_id': 200, 'resource_name': 200}
+    too_long = [f'{f} ({n})' for f, n in limits.items() if len(data.get(f) or '') > n]
+    if too_long:
+        return jsonify({'error': f'Too long (maximum characters): {", ".join(too_long)}'}), 400
+    if data.get('change_details') is not None and not isinstance(data['change_details'], dict):
+        return jsonify({'error': 'change_details must be an object'}), 400
 
     # Stamp the requester's active organization, if any, so non-admin approvers
     # in that org can see/act on it later. Validated against real membership —
     # a stale/tampered session value can't assign the change to a foreign org.
     organization_id = None
     active_org_id = session.get('active_organization_id')
-    if active_org_id and active_org_id in _user_active_org_ids(current_user):
+    if active_org_id and active_org_id in user_active_org_ids(current_user.id):
         organization_id = active_org_id
 
-    change = InfrastructureChange(
-        user_id=current_user.id,
-        organization_id=organization_id,
-        action_type=action_type,
-        resource_type=resource_type,
-        resource_id=resource_id,
-        resource_name=data.get('resource_name'),
-        cloud_provider=data.get('cloud_provider', 'aws'),
+    change, risk_level = new_change_request(
+        current_user.id,
+        action_type=data['action_type'],
+        resource_type=data['resource_type'],
         title=data['title'],
+        resource_id=data.get('resource_id'),
+        resource_name=data.get('resource_name'),
         description=data.get('description'),
-        change_details=change_details,
-        status='pending'
+        cloud_provider=data.get('cloud_provider') or 'aws',
+        change_details=data.get('change_details'),
+        organization_id=organization_id,
     )
-
-    # Auto-approve low-risk changes
-    if risk_level == 'low':
-        change.status = 'approved'
-        change.approver_id = current_user.id
-        change.approval_comment = 'Auto-approved: low risk'
-        change.approved_at = utcnow()
-
-    db.session.add(change)
-    db.session.commit()
 
     result = change.to_dict()
     result['risk_level'] = risk_level
@@ -274,6 +282,7 @@ def list_pending_approvals():
 
 @changes_bp.route('/<int:change_id>/approve', methods=['POST'])
 @login_required
+@write_required
 def approve_change(change_id):
     """Approve someone else's change you review, or confirm your own when nobody else can."""
     change = InfrastructureChange.query.get_or_404(change_id)
@@ -339,6 +348,7 @@ def reject_change(change_id):
 
 @changes_bp.route('/<int:change_id>/execute', methods=['POST'])
 @login_required
+@write_required
 def execute_change(change_id):
     """
     Execute an approved change.
@@ -369,7 +379,7 @@ def execute_change(change_id):
         # Execute the change
         result = _execute_change(change)
 
-        if result.get('status') == 'no_action':
+        if result.get('status') in _NOTHING_DONE:
             db.session.commit()
             return jsonify({
                 'success': False,
@@ -397,14 +407,10 @@ def execute_change(change_id):
         })
 
     except Exception as e:
-        err_str = str(e).lower()
         # If a delete finds the resource gone, it was already deleted (likely via chat):
         # treat as executed. Only for deletes: a "not found" from a stop, resize or rule
         # change means nothing happened, and must not be reported as done.
-        already_gone = change.action_type in _DELETE_ACTIONS and any(k in err_str for k in (
-            'does not exist', 'not found', 'invalidinstanceid', 'dbinstancenotfound',
-            'nosuchbucket', 'notfound', 'resourcenotfound',
-        ))
+        already_gone = change.action_type in _DELETE_ACTIONS and _aws_says_gone(e)
         if already_gone:
             change.status = 'executed'
             change.executed_at = utcnow()
@@ -434,6 +440,7 @@ def execute_change(change_id):
 
 @changes_bp.route('/<int:change_id>/rollback', methods=['POST'])
 @login_required
+@write_required
 def rollback_change(change_id):
     """Rollback an executed change using saved rollback data. Each change rolls back once."""
     change = _locked_change_or_404(change_id)
@@ -494,6 +501,31 @@ def rollback_change(change_id):
 
 _DELETE_ACTIONS = ('delete', 'terminate', 'delete_security_group')
 
+# _execute_change outcomes where no cloud call changed anything: never "executed".
+_NOTHING_DONE = ('no_action', 'skipped')
+
+_GONE_CODES = {
+    'InvalidInstanceID.NotFound', 'InvalidGroup.NotFound', 'InvalidGroupId.NotFound',
+    'NoSuchBucket', 'DBInstanceNotFound', 'DBInstanceNotFoundFault',
+}
+
+
+def _aws_error_code(e: Exception) -> str:
+    response = getattr(e, 'response', None)
+    if isinstance(response, dict):
+        return (response.get('Error') or {}).get('Code') or ''
+    match = re.search(r'An error occurred \(([\w.]+)\)', str(e))
+    return match.group(1) if match else ''
+
+
+def _aws_says_gone(e: Exception) -> bool:
+    """True only for AWS's own "this resource doesn't exist" codes.
+
+    Matching the words "not found" also caught unrelated failures (a malformed id, a
+    role that couldn't be assumed), which then marked a live resource as deleted.
+    """
+    return _aws_error_code(e) in _GONE_CODES
+
 
 def _locked_change_or_404(change_id: int) -> InfrastructureChange:
     """Load a change with a row lock held until the request's next commit (no-op on SQLite)."""
@@ -505,23 +537,160 @@ def _locked_change_or_404(change_id: int) -> InfrastructureChange:
 
 
 def _purge_resource_from_sync(change: InfrastructureChange) -> None:
-    """Remove a deleted/terminated resource from the infrastructure sync table."""
+    """Remove a deleted/terminated resource from the infrastructure sync table.
+
+    Runs in a savepoint: the cloud change has already happened, so a failure here
+    must not break the commit that records it (the change would stay 'approved' and
+    could be run again).
+    """
+    from src.agent.core import DevOpsAgent
     try:
-        query = InfrastructureResource.query.filter_by(
-            user_id=change.user_id,
-            cloud_provider=change.cloud_provider,
-            resource_type=change.resource_type,
-            resource_id=change.resource_id,
-        )
-        # Scope to region when available to avoid deleting the same resource_id
-        # in a different region (e.g. same instance ID reused across regions)
-        if change.change_details and change.change_details.get('region'):
-            query = query.filter_by(region=change.change_details['region'])
-        deleted = query.delete()
-        if deleted:
-            logger.info(f"Purged {deleted} sync record(s) for {change.resource_type}/{change.resource_id}")
+        with db.session.begin_nested():
+            DevOpsAgent._purge_synced_resource(
+                change.user_id, change.resource_type, change.resource_id,
+                region=(change.change_details or {}).get('region'))
     except Exception as e:
         logger.warning(f"Failed to purge resource from sync after execute: {e}")
+
+
+def _resize_ec2(ec2, instance_id: str, instance_type: str) -> None:
+    """Stop, change type, start again. A server that was running is running afterwards,
+    even when AWS refuses the new type; one that was stopped stays stopped."""
+    stopping = ec2.stop_instances(InstanceIds=[instance_id])['StoppingInstances'][0]
+    was_running = (stopping.get('PreviousState') or {}).get('Name') != 'stopped'
+    try:
+        ec2.get_waiter('instance_stopped').wait(InstanceIds=[instance_id])
+        ec2.modify_instance_attribute(InstanceId=instance_id, InstanceType={'Value': instance_type})
+    except Exception as e:
+        if was_running:
+            try:
+                ec2.start_instances(InstanceIds=[instance_id])
+            except Exception as start_error:
+                raise RuntimeError(
+                    f'Resize failed ({e}) and {instance_id} could not be started again '
+                    f'({start_error}). It may be stopped: start it from the AWS console.') from e
+        raise
+    if was_running:
+        ec2.start_instances(InstanceIds=[instance_id])
+
+
+# The four places an EC2 IpPermission lists its sources, and what identifies one.
+_SG_SOURCES = (('IpRanges', 'CidrIp'), ('Ipv6Ranges', 'CidrIpv6'),
+               ('PrefixListIds', 'PrefixListId'), ('UserIdGroupPairs', 'GroupId'))
+
+
+def _single_rules(permissions: list) -> dict:
+    """Split IpPermissions into one-source rules, keyed by what makes each distinct.
+
+    AWS groups every source that shares a port into one permission, so passing a whole
+    permission to revoke removes all of them, not just the one of interest.
+    """
+    rules = {}
+    for perm in permissions or []:
+        base = {k: perm[k] for k in ('IpProtocol', 'FromPort', 'ToPort') if perm.get(k) is not None}
+        for field, id_key in _SG_SOURCES:
+            for source in perm.get(field) or []:
+                key = (base.get('IpProtocol'), base.get('FromPort'), base.get('ToPort'),
+                       field, source.get(id_key))
+                rules[key] = {**base, field: [source]}
+    return rules
+
+
+def _missing_rules(wanted: list, present: list) -> list:
+    have = _single_rules(present)
+    return [rule for key, rule in _single_rules(wanted).items() if key not in have]
+
+
+def _delete_security_group(ec2, group_id: str) -> dict:
+    """Delete a group, first removing other groups' rules that point at it.
+
+    Only the rule entries naming this group are removed. If the delete is then refused
+    (still attached to something), they are put back.
+    """
+    removed = []  # (direction, other group id, rules)
+    notes = []
+
+    def _restore():
+        for direction, other_id, rules in removed:
+            try:
+                getattr(ec2, f'authorize_security_group_{direction}')(
+                    GroupId=other_id, IpPermissions=rules)
+            except Exception as e:
+                logger.error(f"Could not restore {direction} rules on {other_id}: {e}")
+
+    for page in ec2.get_paginator('describe_security_groups').paginate():
+        for sg in page['SecurityGroups']:
+            if sg['GroupId'] == group_id:
+                continue
+            for direction, field in (('ingress', 'IpPermissions'), ('egress', 'IpPermissionsEgress')):
+                rules = [rule for key, rule in _single_rules(sg.get(field)).items()
+                         if key[3] == 'UserIdGroupPairs' and key[4] == group_id]
+                if not rules:
+                    continue
+                try:
+                    getattr(ec2, f'revoke_security_group_{direction}')(
+                        GroupId=sg['GroupId'], IpPermissions=rules)
+                    removed.append((direction, sg['GroupId'], rules))
+                    notes.append(f"{direction} ref removed from {sg['GroupId']} ({sg.get('GroupName', '')})")
+                except Exception as e:
+                    logger.warning(f"Could not remove {direction} ref from {sg['GroupId']}: {e}")
+
+    try:
+        ec2.delete_security_group(GroupId=group_id)
+    except Exception as e:
+        if not _aws_says_gone(e):
+            _restore()
+        if _aws_error_code(e) in ('DependencyViolation', 'InvalidGroup.InUse'):
+            raise RuntimeError(
+                f'Security group {group_id} is still in use by network interfaces '
+                f'(ENIs or EC2 instances). Terminate or reassign those resources first.') from e
+        raise
+    return {'action': 'delete_security_group', 'group_id': group_id, 'status': 'deleted',
+            'references_removed': notes}
+
+
+def _recreate_security_group(ec2, saved: dict) -> dict:
+    """Create a deleted group again from its saved rules (AWS gives it a new id)."""
+    old_id = saved['group_id']
+    if not all(saved.get(k) for k in ('vpc_id', 'group_name', 'group_description')):
+        raise ValueError('The saved copy of this security group is incomplete, so it can\'t be recreated')
+
+    new_id = ec2.create_security_group(
+        GroupName=saved['group_name'], Description=saved['group_description'],
+        VpcId=saved['vpc_id'])['GroupId']
+
+    def _own_id(permissions):
+        """A rule that allowed the group itself must name the new id."""
+        return [{**perm, 'UserIdGroupPairs': [
+            {**pair, 'GroupId': new_id} if pair.get('GroupId') == old_id else pair
+            for pair in perm.get('UserIdGroupPairs') or []]} for perm in permissions or []]
+
+    try:
+        ingress = _own_id(saved.get('ingress_rules'))
+        if ingress:
+            ec2.authorize_security_group_ingress(
+                GroupId=new_id, IpPermissions=list(_single_rules(ingress).values()))
+        # A new group starts with AWS's allow-all outbound rule; keep it only if the
+        # original had it.
+        egress = _own_id(saved.get('egress_rules'))
+        default = ec2.describe_security_groups(
+            GroupIds=[new_id])['SecurityGroups'][0].get('IpPermissionsEgress', [])
+        to_add, to_drop = _missing_rules(egress, default), _missing_rules(default, egress)
+        if to_add:
+            ec2.authorize_security_group_egress(GroupId=new_id, IpPermissions=to_add)
+        if to_drop:
+            ec2.revoke_security_group_egress(GroupId=new_id, IpPermissions=to_drop)
+        tags = [t for t in saved.get('tags') or [] if not t['Key'].startswith('aws:')]
+        if tags:
+            ec2.create_tags(Resources=[new_id], Tags=tags)
+    except Exception:
+        # Leave no half-built group behind, so the rollback can be tried again.
+        try:
+            ec2.delete_security_group(GroupId=new_id)
+        except Exception as cleanup_error:
+            logger.error(f"Could not remove partly restored group {new_id}: {cleanup_error}")
+        raise
+    return {'action': 'rollback_delete_security_group', 'status': 'recreated', 'group_id': new_id}
 
 
 def _capture_rollback_data(change: InfrastructureChange) -> dict:
@@ -616,15 +785,7 @@ def _execute_change(change: InfrastructureChange) -> dict:
             if not new_type:
                 raise ValueError('new_instance_type required in change_details')
 
-            ec2.stop_instances(InstanceIds=[change.resource_id])
-            waiter = ec2.get_waiter('instance_stopped')
-            waiter.wait(InstanceIds=[change.resource_id])
-
-            ec2.modify_instance_attribute(
-                InstanceId=change.resource_id,
-                InstanceType={'Value': new_type}
-            )
-            ec2.start_instances(InstanceIds=[change.resource_id])
+            _resize_ec2(ec2, change.resource_id, new_type)
             return {'action': 'resize', 'new_instance_type': new_type}
 
     elif resource_type == 'rds':
@@ -686,7 +847,9 @@ def _execute_change(change: InfrastructureChange) -> dict:
         if action == 'modify_security_group':
             rules_to_revoke = (change.change_details or {}).get('rules_to_revoke', [])
             if not rules_to_revoke:
-                return {'action': 'modify_security_group', 'status': 'no_rules', 'message': 'No rules to revoke'}
+                return {'action': 'modify_security_group', 'status': 'no_action',
+                        'reason': 'This request does not say which rules to remove, so nothing was changed. '
+                                  'Ask for the rule change in Chat instead.'}
 
             revoked_count = 0
             errors = []
@@ -722,67 +885,7 @@ def _execute_change(change: InfrastructureChange) -> dict:
             return result
 
         elif action in ('delete', 'delete_security_group'):
-            group_id = change.resource_id
-            references_removed = []
-
-            # Find all SGs that reference this one in their rules and remove those references
-            all_sgs = ec2.describe_security_groups()['SecurityGroups']
-            for sg in all_sgs:
-                if sg['GroupId'] == group_id:
-                    continue
-
-                # Check ingress rules for references to this SG
-                ingress_to_revoke = [
-                    rule for rule in sg.get('IpPermissions', [])
-                    if any(
-                        pair.get('GroupId') == group_id
-                        for pair in rule.get('UserIdGroupPairs', [])
-                    )
-                ]
-                if ingress_to_revoke:
-                    try:
-                        ec2.revoke_security_group_ingress(
-                            GroupId=sg['GroupId'],
-                            IpPermissions=ingress_to_revoke
-                        )
-                        references_removed.append(f"ingress ref removed from {sg['GroupId']} ({sg.get('GroupName', '')})")
-                    except Exception as revoke_err:
-                        logger.warning(f"Could not remove ingress ref from {sg['GroupId']}: {revoke_err}")
-
-                # Check egress rules for references to this SG
-                egress_to_revoke = [
-                    rule for rule in sg.get('IpPermissionsEgress', [])
-                    if any(
-                        pair.get('GroupId') == group_id
-                        for pair in rule.get('UserIdGroupPairs', [])
-                    )
-                ]
-                if egress_to_revoke:
-                    try:
-                        ec2.revoke_security_group_egress(
-                            GroupId=sg['GroupId'],
-                            IpPermissions=egress_to_revoke
-                        )
-                        references_removed.append(f"egress ref removed from {sg['GroupId']} ({sg.get('GroupName', '')})")
-                    except Exception as revoke_err:
-                        logger.warning(f"Could not remove egress ref from {sg['GroupId']}: {revoke_err}")
-
-            # Now delete the security group
-            try:
-                ec2.delete_security_group(GroupId=group_id)
-                return {
-                    'action': 'delete_security_group',
-                    'group_id': group_id,
-                    'status': 'deleted',
-                    'references_removed': references_removed
-                }
-            except Exception as e:
-                if 'InvalidGroup.InUse' in str(e):
-                    raise Exception(
-                        f'Security group {group_id} is still in use by network interfaces '
-                        f'(ENIs or EC2 instances). Terminate or reassign those resources first.'
-                    )
-                raise
+            return _delete_security_group(ec2, change.resource_id)
 
     return {'status': 'no_action', 'reason': f'Unsupported: {action} on {resource_type}'}
 
@@ -811,86 +914,31 @@ def _execute_rollback(change: InfrastructureChange) -> dict:
             return {'action': 'rollback_stop', 'instance_id': rollback['instance_id']}
 
         elif change.action_type == 'resize':
-            ec2.stop_instances(InstanceIds=[rollback['instance_id']])
-            waiter = ec2.get_waiter('instance_stopped')
-            waiter.wait(InstanceIds=[rollback['instance_id']])
-            ec2.modify_instance_attribute(
-                InstanceId=rollback['instance_id'],
-                InstanceType={'Value': rollback['instance_type']}
-            )
-            ec2.start_instances(InstanceIds=[rollback['instance_id']])
+            _resize_ec2(ec2, rollback['instance_id'], rollback['instance_type'])
             return {'action': 'rollback_resize', 'restored_type': rollback['instance_type']}
 
     elif resource_type == 'security_group':
         ec2 = get_user_boto_client(change.user_id, 'ec2', region)
         group_id = rollback['group_id']
 
-        # Check if SG was deleted
-        if change.action_type == 'delete_security_group':
+        # Any failure below raises: a returned "failed" result used to be recorded as a
+        # completed rollback, which also blocked trying again.
+        if change.action_type in ('delete', 'delete_security_group'):
             try:
-                # Try to describe it - if it fails, it was deleted
                 ec2.describe_security_groups(GroupIds=[group_id])
-                # If we get here, SG still exists (delete failed or didn't execute)
-                return {'action': 'rollback_delete_security_group', 'status': 'noop', 'reason': 'SG still exists'}
-            except Exception:
-                # SG was deleted, need to recreate it
-                vpc_id = rollback.get('vpc_id')
-                group_name = rollback.get('group_name')
-                group_description = rollback.get('group_description')
-
-                if not all([vpc_id, group_name, group_description]):
-                    return {'action': 'rollback_delete_security_group', 'status': 'failed', 'reason': 'Missing SG metadata for recreation'}
-
-                try:
-                    # Recreate the SG
-                    response = ec2.create_security_group(
-                        GroupName=group_name,
-                        Description=group_description,
-                        VpcId=vpc_id
-                    )
-                    new_group_id = response['GroupId']
-
-                    # Restore ingress rules
-                    ingress_rules = rollback.get('ingress_rules', [])
-                    if ingress_rules:
-                        ec2.authorize_security_group_ingress(GroupId=new_group_id, IpPermissions=ingress_rules)
-
-                    # Restore egress rules (if not default)
-                    egress_rules = rollback.get('egress_rules', [])
-                    if egress_rules:
-                        # Remove default egress rule first
-                        ec2.revoke_security_group_egress(
-                            GroupId=new_group_id,
-                            IpPermissions=[{
-                                'IpProtocol': '-1',
-                                'CidrIp': '0.0.0.0/0'
-                            }]
-                        )
-                        # Add back original rules
-                        ec2.authorize_security_group_egress(GroupId=new_group_id, IpPermissions=egress_rules)
-
-                    # Restore tags
-                    tags = rollback.get('tags', [])
-                    if tags:
-                        tag_dict = {t['Key']: t['Value'] for t in tags}
-                        ec2.create_tags(Resources=[new_group_id], Tags=[{'Key': k, 'Value': v} for k, v in tag_dict.items()])
-
-                    return {'action': 'rollback_delete_security_group', 'status': 'recreated', 'group_id': new_group_id}
-                except Exception as e:
-                    return {'action': 'rollback_delete_security_group', 'status': 'failed', 'error': str(e)}
-        else:
-            # Rollback for modify_security_group (restore rules)
-            try:
-                current = ec2.describe_security_groups(GroupIds=[group_id])
-                if current['SecurityGroups']:
-                    current_ingress = current['SecurityGroups'][0].get('IpPermissions', [])
-                    if current_ingress:
-                        ec2.revoke_security_group_ingress(GroupId=group_id, IpPermissions=current_ingress)
-                    original_ingress = rollback.get('ingress_rules', [])
-                    if original_ingress:
-                        ec2.authorize_security_group_ingress(GroupId=group_id, IpPermissions=original_ingress)
-                return {'action': 'rollback_security_group', 'group_id': group_id}
             except Exception as e:
-                return {'action': 'rollback_security_group', 'status': 'failed', 'error': str(e)}
+                if not _aws_says_gone(e):
+                    raise
+                return _recreate_security_group(ec2, rollback)
+            raise ValueError(f'Security group {group_id} still exists, so there is nothing to restore')
+
+        # Add back only what is missing. This used to remove every current rule first, so
+        # a failure on the next call left the group with no inbound rules at all.
+        current = ec2.describe_security_groups(GroupIds=[group_id])['SecurityGroups'][0]
+        missing = _missing_rules(rollback.get('ingress_rules'), current.get('IpPermissions'))
+        if missing:
+            ec2.authorize_security_group_ingress(GroupId=group_id, IpPermissions=missing)
+        return {'action': 'rollback_security_group', 'group_id': group_id,
+                'rules_restored': len(missing)}
 
     raise ValueError(f'Rollback not supported for resource type: {resource_type}')
