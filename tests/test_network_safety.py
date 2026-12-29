@@ -39,7 +39,8 @@ def test_blocks_url_without_hostname():
         assert_safe_url('http://')
 
 
-def test_allows_private_network_urls():
+def test_self_hosted_install_allows_private_network_urls(monkeypatch):
+    monkeypatch.setenv('ALLOW_PRIVATE_NETWORK_TARGETS', 'true')
     # Self-hosted internal tools (Jenkins/SonarQube/Nexus/Prometheus/K8s
     # service IPs) legitimately live on RFC1918 addresses — must not be blocked.
     assert assert_safe_url('http://10.0.5.20:9090') == 'http://10.0.5.20:9090'
@@ -50,7 +51,7 @@ def test_allows_public_urls():
 
 
 @pytest.mark.parametrize('url', [
-    'http://10.0.5.20:9090',        # RFC1918 — allowed by assert_safe_url, not here
+    'http://10.0.5.20:9090',        # RFC1918 — assert_safe_url can allow it, never here
     'http://192.168.1.1/webhook',
     'http://172.16.0.1/webhook',
     'http://169.254.169.254/latest/meta-data/',

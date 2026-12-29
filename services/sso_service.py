@@ -62,6 +62,12 @@ class Identity:
 _ROLE_PRECEDENCE = ['admin', 'member', 'viewer']
 
 
+def default_role(config: Dict) -> str:
+    """The role for new SSO members. Anything not grantable (e.g. 'owner') is 'member'."""
+    role = (config or {}).get('default_role')
+    return role if role in _ROLE_PRECEDENCE else 'member'
+
+
 def role_from_groups(config: Dict, groups: Optional[List[str]]) -> Optional[str]:
     """Resolve the most-privileged org role for a user's IdP groups, or None.
 
@@ -465,7 +471,6 @@ def find_or_provision_user(org, identity: Identity):
         raise SSOError("This email's domain is not verified for this organization's single sign-on")
 
     config = org.sso_config or {}
-    default_role = config.get('default_role', 'member')
     mapped_role = role_from_groups(config, identity.groups)
 
     user = User.query.filter_by(email=identity.email).first()
@@ -488,6 +493,8 @@ def find_or_provision_user(org, identity: Identity):
     else:
         if user.sso_organization_id and user.sso_organization_id != org.id:
             raise SSOError("This account signs in through a different organization")
+        if user.is_locked():
+            raise SSOError("This account is locked. Try again later or contact support.")
         # Link SSO identity on first federated login without clobbering existing data.
         if not user.sso_provider:
             user.sso_provider = identity.provider
@@ -500,7 +507,7 @@ def find_or_provision_user(org, identity: Identity):
         organization_id=org.id, user_id=user.id).first()
     if membership is None:
         membership = OrganizationMember(
-            organization_id=org.id, user_id=user.id, role=(mapped_role or default_role))
+            organization_id=org.id, user_id=user.id, role=(mapped_role or default_role(config)))
         db.session.add(membership)
     elif mapped_role and membership.role != 'owner':
         # Keep role in sync with IdP groups on each login (never demote an owner).
@@ -601,7 +608,10 @@ def save_config(org_id: int, form: Dict) -> Tuple[bool, Optional[str]]:
         config['tenant_id'] = (form.get('tenant_id') or '').strip()
         config['scopes'] = (form.get('scopes') or '').strip()
 
-    config['default_role'] = (form.get('default_role') or 'member').strip()
+    role = (form.get('default_role') or 'member').strip().lower()
+    if role not in _ROLE_PRECEDENCE:
+        return False, "Default role must be admin, member or viewer"
+    config['default_role'] = role
 
     # Group -> role mapping (optional). Claim/attribute name + "group=role" lines.
     config['groups_claim'] = (form.get('groups_claim') or '').strip()
@@ -613,7 +623,7 @@ def save_config(org_id: int, form: Dict) -> Tuple[bool, Optional[str]]:
         if not sep:
             continue
         group, role = (p.strip() for p in line.split(sep, 1))
-        if group and role.lower() in ('admin', 'member', 'viewer'):
+        if group and role.lower() in _ROLE_PRECEDENCE:
             mappings[group] = role.lower()
     config['role_mappings'] = mappings
     config['enforce_sso'] = str(form.get('enforce_sso', '')).lower() in ('on', 'true', '1', 'yes')

@@ -1,5 +1,7 @@
 """SSRF guard for tools that make outbound HTTP requests to a caller-supplied URL/host."""
 import ipaddress
+import os
+import re
 import socket
 from urllib.parse import urlparse, urljoin
 
@@ -7,151 +9,163 @@ import requests
 
 _MAX_REDIRECTS = 5
 
+PRIVATE_TARGETS_ENV = 'ALLOW_PRIVATE_NETWORK_TARGETS'
+
+_NAT64_NETWORK = ipaddress.ip_network('64:ff9b::/96')
+_METADATA_IPV6 = frozenset({ipaddress.ip_address('fd00:ec2::254')})  # EC2 metadata over IPv6
+
 
 class UnsafeUrlError(ValueError):
     """Raised when a URL resolves to a disallowed (internal/link-local) host."""
 
 
-def _is_blocked_ip(ip_str: str) -> bool:
-    try:
-        ip = ipaddress.ip_address(ip_str)
-    except ValueError:
-        return True  # unparsable — treat as unsafe
-    # Note: RFC1918 private ranges are deliberately NOT blocked here — these
-    # tools are designed to reach self-hosted internal infra (Jenkins,
-    # SonarQube, Nexus, Prometheus, Grafana, K8s service IPs), which almost
-    # always lives on a private IP. Blocking is_private would break that
-    # legitimate, intended use. We block only targets that are never a
-    # legitimate configured target: the cloud metadata service (link-local),
-    # loopback (the app server's own local-only services), and multicast/
-    # unspecified addresses.
+def private_targets_allowed() -> bool:
+    """May tools connect to private network addresses (10.x, 192.168.x, ...)?
+
+    Tool calls leave from the server running this app. On a self-hosted install
+    a private address is the operator's own Jenkins or Prometheus. On the hosted
+    site it is the platform's network, never the customer's, so it is refused
+    unless the operator opts in.
+    """
+    explicit = os.environ.get(PRIVATE_TARGETS_ENV, '').strip().lower()
+    if explicit:
+        return explicit in ('1', 'true', 'yes')
+    from src.tools.host_local import host_tools_enabled
+    return host_tools_enabled()
+
+
+def _effective_ip(ip_str: str):
+    """The address a connection really reaches: unwraps IPv4 carried inside IPv6.
+
+    Before 3.10.16, Python's is_loopback / is_link_local are False for
+    ::ffff:127.0.0.1, although connecting to it reaches 127.0.0.1.
+    """
+    ip = ipaddress.ip_address(ip_str)
+    if ip.version == 6:
+        embedded = ip.ipv4_mapped or ip.sixtofour
+        if embedded is None and ip in _NAT64_NETWORK:
+            embedded = ipaddress.ip_address(int(ip) & 0xFFFFFFFF)
+        if embedded is not None:
+            return embedded
+    return ip
+
+
+def _is_never_allowed(ip) -> bool:
     return (
         ip.is_loopback
         or ip.is_link_local  # covers 169.254.0.0/16 (cloud metadata) and fe80::/10
         or ip.is_multicast
         or ip.is_unspecified
+        or ip in _METADATA_IPV6
     )
+
+
+def _is_internal_ip(ip_str: str) -> bool:
+    """True for anything that isn't a public internet address."""
+    try:
+        ip = _effective_ip(ip_str)
+    except ValueError:
+        return True  # unparsable - treat as unsafe
+    return (_is_never_allowed(ip) or ip.is_reserved or not ip.is_global
+            or getattr(ip, 'is_site_local', False))
+
+
+def _is_blocked_ip(ip_str: str) -> bool:
+    """The policy for tool targets. See private_targets_allowed() for private ranges."""
+    if not private_targets_allowed():
+        return _is_internal_ip(ip_str)
+    try:
+        return _is_never_allowed(_effective_ip(ip_str))
+    except ValueError:
+        return True
+
+
+def _resolve_checked(host: str, is_blocked) -> str:
+    """Resolve `host` and refuse it if any address is blocked. Returns the first address."""
+    if host.lower().rstrip('.') == 'metadata.google.internal':
+        raise UnsafeUrlError(f"Access to {host} is not allowed")
+    try:
+        addr_infos = socket.getaddrinfo(host, None)
+    except (socket.gaierror, UnicodeError) as e:
+        raise UnsafeUrlError(f"Could not resolve host {host!r}: {e}")
+    if not addr_infos:
+        raise UnsafeUrlError(f"Could not resolve host {host!r}")
+    for info in addr_infos:
+        ip_str = info[4][0]
+        if is_blocked(ip_str):
+            raise UnsafeUrlError(
+                f"host {host!r} resolves to a disallowed internal/private address ({ip_str}). "
+                "Requests are made from the DevOps Agent server, so the target needs a public address."
+            )
+    return addr_infos[0][4][0]
+
+
+def _http_hostname(url: str) -> str:
+    if not url or not isinstance(url, str):
+        raise UnsafeUrlError("URL must be a non-empty string")
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+    except ValueError as e:
+        raise UnsafeUrlError(f"Invalid URL: {e}")
+    if parsed.scheme not in ('http', 'https'):
+        raise UnsafeUrlError(f"URL scheme must be http or https, got: {parsed.scheme!r}")
+    if not hostname:
+        raise UnsafeUrlError("URL must include a hostname")
+    return hostname
 
 
 def assert_safe_host(host: str) -> str:
     """
-    Validate that `host` (a bare hostname or IP, no scheme) does not resolve to
-    a loopback, link-local, multicast or unspecified address — the same SSRF
-    policy as `assert_safe_url` but for callers that connect at the socket
-    level (e.g. a raw TCP probe) rather than over HTTP.
+    Same policy as `assert_safe_url`, for callers that connect at the socket
+    level (e.g. a raw TCP probe) with a bare hostname or IP.
 
     Returns the first resolved IP address string. Raises UnsafeUrlError if the
     host is missing, unresolvable, or resolves to a disallowed address.
     """
     if not host or not isinstance(host, str):
         raise UnsafeUrlError("host must be a non-empty string")
-
-    if host.lower() in ('metadata.google.internal',):
-        raise UnsafeUrlError(f"Access to {host} is not allowed")
-
-    try:
-        addr_infos = socket.getaddrinfo(host, None)
-    except socket.gaierror as e:
-        raise UnsafeUrlError(f"Could not resolve host {host!r}: {e}")
-
-    first_ip = None
-    for _, _, _, _, sockaddr in addr_infos:
-        ip_str = sockaddr[0]
-        if first_ip is None:
-            first_ip = ip_str
-        if _is_blocked_ip(ip_str):
-            raise UnsafeUrlError(
-                f"host {host!r} resolves to a disallowed internal/private address ({ip_str})"
-            )
-
-    if first_ip is None:
-        raise UnsafeUrlError(f"Could not resolve host {host!r}")
-    return first_ip
+    return _resolve_checked(host, _is_blocked_ip)
 
 
 def assert_safe_url(url: str) -> str:
     """
-    Validate that `url` is http(s) and does not resolve to a loopback,
-    link-local, or other always-illegitimate address (blocks SSRF to cloud
-    metadata endpoints and services bound to the app server's own loopback
-    interface). Returns the url unchanged if safe.
-
-    Raises UnsafeUrlError if the URL is disallowed.
+    Validate that `url` is http(s) and does not resolve to a disallowed address:
+    always loopback, link-local (cloud metadata), multicast and unspecified; and
+    private ranges too unless private_targets_allowed(). Returns the url
+    unchanged if safe, raises UnsafeUrlError if not.
     """
-    if not url or not isinstance(url, str):
-        raise UnsafeUrlError("URL must be a non-empty string")
-
-    parsed = urlparse(url)
-    if parsed.scheme not in ('http', 'https'):
-        raise UnsafeUrlError(f"URL scheme must be http or https, got: {parsed.scheme!r}")
-
-    hostname = parsed.hostname
-    if not hostname:
-        raise UnsafeUrlError("URL must include a hostname")
-
-    if hostname.lower() in ('metadata.google.internal',):
-        raise UnsafeUrlError(f"Access to {hostname} is not allowed")
-
-    try:
-        addr_infos = socket.getaddrinfo(hostname, None)
-    except socket.gaierror as e:
-        raise UnsafeUrlError(f"Could not resolve host {hostname!r}: {e}")
-
-    for family, _, _, _, sockaddr in addr_infos:
-        ip_str = sockaddr[0]
-        if _is_blocked_ip(ip_str):
-            raise UnsafeUrlError(
-                f"URL host {hostname!r} resolves to a disallowed internal/private address ({ip_str})"
-            )
-
+    _resolve_checked(_http_hostname(url), _is_blocked_ip)
     return url
 
 
 def assert_safe_external_webhook_url(url: str) -> str:
     """
-    Stricter sibling of assert_safe_url() for arbitrary user-configured
-    EXTERNAL webhook endpoints (Slack/Teams/generic outbound webhooks) — a
-    different trust model than assert_safe_url's self-hosted-internal-tool
-    targets (Jenkins/SonarQube/Nexus/Prometheus/K8s service IPs/etc.), which
-    legitimately live on private IPs. Here there is no legitimate reason for
-    a notification webhook to target RFC1918/loopback/link-local/reserved
-    space, so those ranges are blocked too (not just loopback/link-local).
-
-    Raises UnsafeUrlError if disallowed. Returns the url unchanged if safe.
+    Stricter sibling of assert_safe_url() for arbitrary user-configured EXTERNAL
+    webhook endpoints (Slack/Teams/generic outbound webhooks). There is never a
+    legitimate reason for these to target private address space, so only public
+    addresses pass, whatever private_targets_allowed() says.
     """
-    if not url or not isinstance(url, str):
-        raise UnsafeUrlError("URL must be a non-empty string")
-
-    parsed = urlparse(url)
-    if parsed.scheme not in ('http', 'https'):
-        raise UnsafeUrlError(f"URL scheme must be http or https, got: {parsed.scheme!r}")
-
-    hostname = parsed.hostname
-    if not hostname:
-        raise UnsafeUrlError("URL must include a hostname")
-
-    try:
-        addr_infos = socket.getaddrinfo(hostname, None)
-    except socket.gaierror as e:
-        raise UnsafeUrlError(f"Could not resolve host {hostname!r}: {e}")
-
-    for _, _, _, _, sockaddr in addr_infos:
-        ip = ipaddress.ip_address(sockaddr[0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved \
-                or ip.is_multicast or ip.is_unspecified:
-            raise UnsafeUrlError(
-                f"Webhook URL host {hostname!r} resolves to a disallowed private/internal address ({sockaddr[0]})"
-            )
-
+    _resolve_checked(_http_hostname(url), _is_internal_ip)
     return url
 
 
-_SENSITIVE_HEADERS = ('authorization', 'cookie', 'proxy-authorization')
+# Any header that looks like a credential, not a fixed list: GitLab sends its token
+# as PRIVATE-TOKEN, others as X-Api-Key and so on.
+_SENSITIVE_HEADER_RE = re.compile(r'auth|cookie|token|key|secret|password', re.IGNORECASE)
 
 
 def _origin(url: str) -> tuple:
     parsed = urlparse(url)
     return (parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == 'https' else 80))
+
+
+def _keeps_credentials(current_url: str, next_url: str) -> bool:
+    """Same origin, or the same host moving from http:80 to https:443 (as `requests` does)."""
+    current, following = _origin(current_url), _origin(next_url)
+    return current == following or (
+        current[1] == following[1] and current[0::2] == ('http', 80)
+        and following[0::2] == ('https', 443))
 
 
 def safe_request(
@@ -181,9 +195,8 @@ def safe_request(
     self-hosted-internal-tool trust model assert_safe_url is designed for),
     and must not have that stricter policy silently loosened on a redirect hop.
 
-    Also drops Authorization/Cookie/Proxy-Authorization headers when a
-    redirect crosses to a different origin (scheme+host+port), matching
-    `requests`' own built-in cross-origin redirect behavior — otherwise a
+    Also drops credential-looking headers when a redirect crosses to a different
+    origin (scheme+host+port) — otherwise a
     caller-supplied base_url (Grafana/SonarQube/Nexus/etc., typically called
     with a bearer token in headers) that gets redirected to a different host
     would hand that live credential to whatever responded with the redirect.
@@ -201,13 +214,16 @@ def safe_request(
             if not location:
                 return response
             next_url = urljoin(current_url, location)
-            if _origin(next_url) != _origin(current_url):
+            if not _keeps_credentials(current_url, next_url):
                 if kwargs.get('headers'):
                     kwargs['headers'] = {
                         k: v for k, v in kwargs['headers'].items()
-                        if k.lower() not in _SENSITIVE_HEADERS
+                        if not _SENSITIVE_HEADER_RE.search(k)
                     }
                 kwargs.pop('auth', None)  # e.g. Nexus's HTTPBasicAuth tuple
+            if kwargs.get('stream'):
+                response.close()
+            kwargs.pop('params', None)  # the Location is the whole next URL
             current_url = next_url
             continue
         return response

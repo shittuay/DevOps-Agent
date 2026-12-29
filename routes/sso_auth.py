@@ -263,7 +263,7 @@ def _render_test_result(org, identity):
         session.pop(key, None)
     config = org.sso_config or {}
     mapped_role = (sso_service.role_from_groups(config, identity.groups)
-                   or config.get('default_role', 'member'))
+                   or sso_service.default_role(config))
     logger.info("SSO test successful for org %s: %s", org.id, identity.email)
     return render_template('sso_test_result.html', org=org, identity=identity,
                            mapped_role=mapped_role, error=None)

@@ -13,6 +13,9 @@ from rich.table import Table
 # Add src to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'src'))
 
+# The CLI runs on the operator's own machine, so tools may reach its private network.
+os.environ.setdefault('ALLOW_PRIVATE_NETWORK_TARGETS', 'true')
+
 from src.config import ConfigManager
 from src.agent import DevOpsAgent
 from src.utils import setup_logging, get_logger

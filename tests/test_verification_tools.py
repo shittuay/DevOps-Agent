@@ -24,8 +24,9 @@ class TestAssertSafeHost:
         with pytest.raises(UnsafeUrlError):
             assert_safe_host(host)
 
-    def test_allows_private_and_public(self):
-        # RFC1918 is allowed (self-hosted internal infra), same as assert_safe_url
+    def test_allows_private_and_public(self, monkeypatch):
+        # RFC1918 only on a self-hosted install, same as assert_safe_url
+        monkeypatch.setenv('ALLOW_PRIVATE_NETWORK_TARGETS', 'true')
         assert assert_safe_host('10.0.5.20') == '10.0.5.20'
         ip = assert_safe_host('93.184.216.34')
         assert ip == '93.184.216.34'
@@ -46,7 +47,8 @@ class TestAssertSafeHost:
 def _resp(status, text='<html>ok</html>', headers=None, url='http://x/'):
     r = MagicMock()
     r.status_code = status
-    r.text = text
+    r.encoding = 'utf-8'
+    r.iter_content.side_effect = lambda size: iter([text.encode()[:size]])
     r.headers = headers or {'Server': 'nginx', 'Content-Type': 'text/html'}
     r.url = url
     return r

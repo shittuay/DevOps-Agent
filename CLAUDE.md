@@ -620,10 +620,13 @@ outbound HTTP request is a potential SSRF vector (the param is ultimately driven
 `assert_safe_url(url)` (raises `UnsafeUrlError`, a `ValueError` subclass — safe to let existing
 `except Exception` handlers catch it) before making the request. It blocks loopback/link-local/
 multicast/unspecified addresses (covers the cloud metadata endpoint `169.254.169.254` and the
-app server's own local-only services) but **deliberately allows RFC1918 private ranges** — these
-tools are designed to reach self-hosted internal infra (Jenkins/SonarQube/Nexus/Prometheus/K8s
-service IPs almost always sit on private IPs), so blocking `is_private` would break their
-intended use, not just close an attack path.
+app server's own local-only services) always, and **private ranges (10.x, 192.168.x, 100.64/10,
+IPv6 ULA) unless `private_targets_allowed()`** (2026-12-29). Tool calls leave from this server, so on
+the hosted site a private address is the platform's network (since 2026-12-08, the owner's home
+LAN), never the customer's. `ALLOW_PRIVATE_NETWORK_TARGETS=true` allows them for a self-hosted
+Jenkins/Prometheus; it defaults to `DEVOPS_AGENT_HOST_TOOLS`, and the CLI turns it on. IPv4 inside
+IPv6 (`::ffff:127.0.0.1`) is unwrapped by `_effective_ip()` first: the server's Python 3.10.12
+says such an address is not loopback. Never test `ip.is_loopback` etc. on a raw `ip_address()`.
 
 **`assert_safe_url()` only validates the URL you hand it — it has no say over what happens
 next.** If the actual request then lets `requests` auto-follow redirects (the default), a server
@@ -632,7 +635,7 @@ it, since redirect-following happens inside urllib3 with zero knowledge of this 
 policy. **For any `requests`-based call, use `safe_request(method, url, **kwargs)`** (same
 module) instead of `requests.get/post/etc.` directly — it re-validates every redirect hop before
 following it, raises `UnsafeUrlError` on rejection, caps the chain at 5 hops, and strips
-`Authorization`/`Cookie`/`auth=` on any cross-origin hop so a redirected base_url can't leak a
+`auth=` and any credential-looking header (`Authorization`, `PRIVATE-TOKEN`, `X-Api-Key`...) on any cross-origin hop so a redirected base_url can't leak a
 live credential to whatever responded with the redirect. Pass `validator=` if the call site needs
 a stricter policy than `assert_safe_url` — **`assert_safe_external_webhook_url()`** (same module)
 is the shared stricter policy for arbitrary user-configured *external* webhook endpoints
@@ -1567,6 +1570,8 @@ Optional:
 - `DEVOPS_AGENT_HOST_TOOLS` - `true` registers the tools that act on this server (shell commands,
   git, docker, terraform, ansible) and enables `/api/sandbox/run`. Self-hosted installs only; leave it
   unset on the hosted site (2026-10-22).
+- `ALLOW_PRIVATE_NETWORK_TARGETS` - `true` lets tools connect to private addresses from this server
+  (defaults to `DEVOPS_AGENT_HOST_TOOLS`). Never set it on the hosted site.
 - `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` — consumed by
   `docker-compose.yml` only. **`POSTGRES_PASSWORD` has no default and compose
   refuses to start without it** (`${POSTGRES_PASSWORD:?…}` on both the `db` and
@@ -2611,6 +2616,16 @@ demoting or removing the only active owner. The Kimi rate-limit retry in `core.p
 `tests/test_org_role_escalation.py`. Reviewed and fine: the home-PC deploy scripts (`deploy/home/`).
 Smell noted, not changed: `api/v1/conversations.py` hardcodes "Starter plan ($29/month) for 500
 credits" in two trial prompts instead of reading `TIER_DEFINITIONS`.
+
+2026-12-29 scheduled review: the SSRF guard (see "SSRF guard" above) let any signed-in user reach
+the server's loopback through `http://[::ffff:127.0.0.1]/` and its local network through
+`http_check`/`tcp_check`, which need no confirmation. `http_check` and the smoke tests also downloaded
+the whole response body with a model-chosen timeout; they now stream (4 KB at most, 30s cap). SSO:
+`default_role` accepted any posted value, so an org admin could set `owner` and sign in as a new owner;
+only `sso_service._ROLE_PRECEDENCE` roles count, on save and on use. A locked account is refused at
+SSO sign-in too. Guard: `tests/test_review_2026_12_29.py`. Noted, not changed: an admin lock doesn't
+end sessions or API keys; Entra ID never sends `email_verified`, so Azure SSO is probably always
+refused; an unverified domain claim blocks its real owner from adding the domain.
 
 ### Known gaps found by the 2026-10-14 docs audit (not yet fixed)
 
