@@ -7,8 +7,8 @@ purpose-built tool instead of improvising (a live incident had the agent run
 
 Both tools are read-only and SSRF-guarded via `src/utils/network_safety.py`
 (`assert_safe_url` / `safe_request` re-validate every redirect hop and strip
-auth headers cross-origin; `assert_safe_host` blocks loopback / link-local /
-metadata for the raw socket path). They are registered unconditionally and sit
+auth headers cross-origin; `assert_safe_host` applies the same policy to the raw
+socket path). They are registered unconditionally and sit
 in `ALWAYS_TOOL_NAMES`, so the model can always reach for them.
 """
 import socket
@@ -21,6 +21,27 @@ from ..utils.network_safety import assert_safe_host, assert_safe_url, safe_reque
 logger = get_logger(__name__)
 
 _BODY_SNIPPET_CHARS = 500
+_BODY_READ_BYTES = 4096
+_MAX_TIMEOUT_SECONDS = 30
+
+
+def _clamp_timeout(value: Any, default: int) -> float:
+    """The model picks the timeout; keep one probe from holding a worker thread."""
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return default
+    return min(seconds, _MAX_TIMEOUT_SECONDS) if seconds > 0 else default
+
+
+def _body_snippet(resp: Any) -> str:
+    """The start of a streamed response body. Never reads the rest of it."""
+    raw = next(resp.iter_content(_BODY_READ_BYTES), b'')
+    try:
+        text = raw.decode(resp.encoding or 'utf-8', errors='replace')
+    except LookupError:  # the server named an encoding Python doesn't know
+        text = raw.decode('utf-8', errors='replace')
+    return text[:_BODY_SNIPPET_CHARS]
 
 
 def http_check(
@@ -46,7 +67,8 @@ def http_check(
 
     started = time.monotonic()
     try:
-        resp = safe_request(method, url, headers=headers or {}, timeout=timeout)
+        resp = safe_request(method, url, headers=headers or {},
+                            timeout=_clamp_timeout(timeout, 10), stream=True)
     except UnsafeUrlError as e:
         return {'success': False, 'reachable': False, 'url': url, 'error': str(e),
                 'message': f'Refused to follow a redirect from {url}: {e}'}
@@ -58,9 +80,11 @@ def http_check(
     elapsed_ms = int((time.monotonic() - started) * 1000)
     body = ''
     try:
-        body = (resp.text or '')[:_BODY_SNIPPET_CHARS]
+        body = _body_snippet(resp)
     except Exception:  # noqa: BLE001
         pass
+    finally:
+        resp.close()
     final_url = getattr(resp, 'url', url) or url
     matched = None if expected_status is None else (resp.status_code == expected_status)
 
@@ -105,6 +129,8 @@ def tcp_check(host: str, port: int, timeout: int = 5) -> Dict[str, Any]:
     if not 1 <= port <= 65535:
         return {'success': False, 'open': False, 'host': host, 'port': port,
                 'error': 'port out of range', 'message': 'port must be between 1 and 65535'}
+
+    timeout = _clamp_timeout(timeout, 5)
 
     try:
         resolved_ip = assert_safe_host(host)

@@ -1259,7 +1259,8 @@ def run_smoke_test(
     """Run a basic HTTP smoke test against a deployed service to verify it is healthy."""
     try:
         assert_safe_url(url)
-        resp = safe_request('GET', url, headers=headers or {}, timeout=timeout)
+        resp = safe_request('GET', url, headers=headers or {}, timeout=timeout, stream=True)
+        resp.close()  # only the status matters; never download the body
         success = resp.status_code == expected_status
         return {
             'success': success,
@@ -1287,7 +1288,8 @@ def auto_rollback_deployment(
         assert_safe_url(health_check_url)
         # Run health check
         try:
-            resp = safe_request('GET', health_check_url, timeout=health_timeout)
+            resp = safe_request('GET', health_check_url, timeout=health_timeout, stream=True)
+            resp.close()
             healthy = resp.status_code == expected_status
         except Exception:
             healthy = False
