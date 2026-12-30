@@ -2497,6 +2497,20 @@ check your account" when it was only queued behind others (`run_queued_at` set,
 "waiting to start"). `alert_stuck_runs` and `_notify_finished` share `_notify_users()` (in-app
 rows committed together, then a push per recipient) instead of two copies of that block.
 
+2026-12-30 scheduled review: **the generic cloud tools only call published API operations.**
+`aws_api_read`/`aws_api_write` go through `_api_operation()` (the boto3 client's
+`method_to_api_mapping`), GCP through `_gcp_execute()` (the discovery document; no file uploads),
+and Azure refuses path parts starting with `_`. SDK clients also carry convenience helpers that
+act on the machine running this app; **never `getattr` a caller-supplied name on an SDK client
+without checking it against the service model.** `create_lambda_function` takes `source_code` or
+`s3_bucket`/`s3_key`; `zip_file_path` works only with `DEVOPS_AGENT_HOST_TOOLS=true` (the CLI
+included). MCP access tokens and auth codes are now decided by the database, not a per-worker
+cache, so an expired or deleted token stops working everywhere; memory holds only tokens whose
+database write failed. No tests were added for this in the PR. Noted, not changed: `gcp_api_*` always sends
+`project`, which newer GCP APIs (those taking `parent`) reject, so the tool's own redis and
+cloudfunctions examples fail; before fixing that, make Redis `getAuthString` and API Keys
+`getKeyString` need confirmation, since their names look like plain reads.
+
 2026-12-17 scheduled review: **the Coach stops paying for an answer nobody will read.** The
 2026-12-16 keep-alive (`_sse_with_keepalive`) runs the model stream on a worker thread; when the
 learner closed the page, the response generator was closed but the thread kept reading the stream to

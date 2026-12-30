@@ -1631,6 +1631,8 @@ def _azure_execute(client_type: str, operation_path: str, params: Optional[Dict[
         raise Exception(f'Unknown Azure client type: "{client_type}". '
                         'Valid values: compute, storage, network, resource, monitor, container, sql')
     parts = operation_path.strip().split('.')
+    if any(part.startswith('_') for part in parts):
+        raise ValueError(f'"{operation_path}" is not an Azure SDK operation')
     obj = client
     for part in parts[:-1]:
         obj = getattr(obj, part)

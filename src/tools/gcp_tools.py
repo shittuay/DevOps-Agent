@@ -1771,6 +1771,30 @@ def _is_gcp_read(method: str) -> bool:
     return any(method.lower().startswith(p) for p in _GCP_READ_METHODS)
 
 
+def _gcp_execute(api_name: str, api_version: str, resource_path: str, method: str,
+                 params: Optional[Dict[str, Any]]) -> Any:
+    """Call one method published in the API's discovery document."""
+    params = dict(params or {})
+    # googleapiclient reads these as a file on the machine running this app.
+    if 'media_body' in params or 'media_mime_type' in params:
+        raise ValueError('File uploads are not available through this tool')
+    from googleapiclient import discovery as gcp_discovery
+    credentials, project_id = _get_user_gcp_credentials()
+    if not credentials:
+        raise ValueError('GCP credentials not configured. Please configure your GCP credentials in Settings.')
+    obj = gcp_discovery.build(api_name, api_version, credentials=credentials)
+    # "projects.locations.functions" -> service.projects().locations().functions()
+    for part in resource_path.split('.'):
+        if part not in obj._resourceDesc.get('resources', {}):
+            raise ValueError(f'{api_name}/{api_version} has no resource "{resource_path}"')
+        obj = getattr(obj, part)()
+    if method not in obj._resourceDesc.get('methods', {}):
+        raise ValueError(f'{api_name}/{api_version} {resource_path} has no method "{method}"')
+    params.setdefault('project', project_id)
+    call = getattr(obj, method, None) or getattr(obj, f'{method}_')  # "import" -> import_
+    return call(**params).execute()
+
+
 def gcp_api_read(
     api_name: str,
     api_version: str,
@@ -1789,17 +1813,7 @@ def gcp_api_read(
     if not _is_gcp_read(method):
         return {'success': False, 'error': f'"{method}" does not look like a read operation. Use gcp_api_write for create/update/delete.'}
     try:
-        from googleapiclient import discovery as gcp_discovery
-        credentials, project_id = _get_user_gcp_credentials()
-        if not credentials:
-            return {'success': False, 'error': 'GCP credentials not configured. Please configure your GCP credentials in Settings.'}
-        service = gcp_discovery.build(api_name, api_version, credentials=credentials)
-        # Navigate dot-separated resource path: "projects.locations.functions" → service.projects().locations().functions()
-        obj = service
-        for part in resource_path.split('.'):
-            obj = getattr(obj, part)()
-        all_params = {'project': project_id, **(params or {})}
-        result = obj.__getattribute__(method)(**all_params).execute()
+        result = _gcp_execute(api_name, api_version, resource_path, method, params)
         return {'success': True, 'api': f'{api_name}/{api_version}', 'resource': resource_path,
                 'method': method, 'result': result}
     except Exception as e:
@@ -1826,16 +1840,7 @@ def gcp_api_write(
     if _is_gcp_read(method):
         return {'success': False, 'error': f'"{method}" looks like a read operation. Use gcp_api_read instead.'}
     try:
-        from googleapiclient import discovery as gcp_discovery
-        credentials, project_id = _get_user_gcp_credentials()
-        if not credentials:
-            return {'success': False, 'error': 'GCP credentials not configured. Please configure your GCP credentials in Settings.'}
-        service = gcp_discovery.build(api_name, api_version, credentials=credentials)
-        obj = service
-        for part in resource_path.split('.'):
-            obj = getattr(obj, part)()
-        all_params = {'project': project_id, **(params or {})}
-        result = obj.__getattribute__(method)(**all_params).execute()
+        result = _gcp_execute(api_name, api_version, resource_path, method, params)
         return {'success': True, 'api': f'{api_name}/{api_version}', 'resource': resource_path,
                 'method': method, 'result': result,
                 'message': f'Successfully executed {api_name}.{resource_path}.{method}'}

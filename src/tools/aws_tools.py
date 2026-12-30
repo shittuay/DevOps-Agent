@@ -3539,42 +3539,78 @@ def delete_security_group(group_id: str, region: Optional[str] = None) -> Dict[s
         return {'success': False, 'error': str(e)}
 
 
+_LAMBDA_SOURCE_SUFFIXES = {'python': '.py', 'nodejs': '.js', 'ruby': '.rb'}
+
+
+def _lambda_code(runtime: str, handler: str, source_code: Optional[str], s3_bucket: Optional[str],
+                 s3_key: Optional[str], zip_file_path: Optional[str]) -> Dict[str, Any]:
+    """Build create_function's Code argument from exactly one code source."""
+    import io
+    import zipfile
+    from src.tools.host_local import host_tools_enabled
+
+    if sum(map(bool, (source_code, s3_bucket or s3_key, zip_file_path))) != 1:
+        raise ValueError('Give the code one way: source_code, or s3_bucket and s3_key.')
+    if zip_file_path:
+        # A path names a file on the machine running this app, not the user's.
+        if not host_tools_enabled():
+            raise ValueError('Local files are not available here. Pass source_code, or '
+                             's3_bucket and s3_key.')
+        with open(zip_file_path, 'rb') as f:
+            return {'ZipFile': f.read()}
+    if source_code:
+        suffix = next((s for lang, s in _LAMBDA_SOURCE_SUFFIXES.items() if runtime.startswith(lang)), None)
+        if suffix is None:
+            raise ValueError(f'source_code is not supported for {runtime}. Use s3_bucket and s3_key.')
+        entry = zipfile.ZipInfo(handler.rsplit('.', 1)[0] + suffix)
+        entry.external_attr = 0o644 << 16  # Lambda must be able to read the file
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(entry, source_code)
+        return {'ZipFile': buffer.getvalue()}
+    if not (s3_bucket and s3_key):
+        raise ValueError('Give both s3_bucket and s3_key.')
+    return {'S3Bucket': s3_bucket, 'S3Key': s3_key}
+
+
 def create_lambda_function(
     function_name: str,
     runtime: str,
     role_arn: str,
     handler: str,
-    zip_file_path: str,
+    zip_file_path: Optional[str] = None,
     description: Optional[str] = None,
     timeout: int = 3,
     memory_size: int = 128,
     environment_variables: Optional[Dict[str, str]] = None,
-    region: Optional[str] = None
+    region: Optional[str] = None,
+    source_code: Optional[str] = None,
+    s3_bucket: Optional[str] = None,
+    s3_key: Optional[str] = None
 ) -> Dict[str, Any]:
     """
-    Create a new Lambda function.
+    Create a new Lambda function from inline source code or a ZIP file in S3.
 
     Args:
         function_name: Name of the Lambda function
         runtime: Runtime (e.g., python3.9, nodejs18.x, java11)
         role_arn: IAM role ARN for Lambda execution
         handler: Handler function (e.g., index.handler)
-        zip_file_path: Path to ZIP file containing function code
+        zip_file_path: Local ZIP file (needs DEVOPS_AGENT_HOST_TOOLS=true)
         description: Function description
         timeout: Timeout in seconds (1-900)
         memory_size: Memory in MB (128-10240)
         environment_variables: Environment variables dict
         region: AWS region
+        source_code: Contents of the handler's file (Python, Node.js or Ruby)
+        s3_bucket / s3_key: Location of a deployment ZIP in the user's account
 
     Returns:
         Dictionary with created Lambda function information
     """
     try:
+        code = _lambda_code(runtime, handler, source_code, s3_bucket, s3_key, zip_file_path)
         lambda_client = _get_boto_client('lambda', region)
-
-        # Read ZIP file
-        with open(zip_file_path, 'rb') as f:
-            zip_content = f.read()
 
         # Build create parameters
         create_params = {
@@ -3582,7 +3618,7 @@ def create_lambda_function(
             'Runtime': runtime,
             'Role': role_arn,
             'Handler': handler,
-            'Code': {'ZipFile': zip_content},
+            'Code': code,
             'Timeout': timeout,
             'MemorySize': memory_size
         }
@@ -13302,6 +13338,16 @@ def _secret_read_refusal(service: str, op_lower: str, params: Dict[str, Any]) ->
     return None
 
 
+def _api_operation(client, op_lower: str):
+    """The client's method for a published AWS API operation, else None.
+
+    A boto3 client also carries helpers that are not API operations and act on the
+    machine this app runs on, so nothing outside the service model may be called."""
+    if op_lower not in client.meta.method_to_api_mapping:
+        return None
+    return getattr(client, op_lower)
+
+
 def aws_api_read(
     service: str,
     operation: str,
@@ -13328,9 +13374,9 @@ def aws_api_read(
         return {'success': False, 'error': refusal, 'error_code': 'SecretDisclosureRefused'}
     try:
         client = _get_boto_client(service.lower(), region)
-        method = getattr(client, op_lower, None)
+        method = _api_operation(client, op_lower)
         if method is None:
-            return {'success': False, 'error': f'boto3.client("{service}") has no method "{operation}"'}
+            return {'success': False, 'error': f'"{operation}" is not an AWS API operation of "{service}"'}
         result = method(**(params or {}))
         result.pop('ResponseMetadata', None)
         return {
@@ -13371,9 +13417,9 @@ def aws_api_write(
         }
     try:
         client = _get_boto_client(service.lower(), region)
-        method = getattr(client, op_lower, None)
+        method = _api_operation(client, op_lower)
         if method is None:
-            return {'success': False, 'error': f'boto3.client("{service}") has no method "{operation}"'}
+            return {'success': False, 'error': f'"{operation}" is not an AWS API operation of "{service}"'}
         result = method(**(params or {}))
         result.pop('ResponseMetadata', None)
         return {
@@ -14424,7 +14470,7 @@ def get_tools() -> List[Dict[str, Any]]:
         },
         {
             'name': 'create_lambda_function',
-            'description': 'Create a new Lambda function from a ZIP file',
+            'description': 'Create a new Lambda function from inline source code, or from a ZIP file in S3',
             'input_schema': {
                 'type': 'object',
                 'properties': {
@@ -14444,9 +14490,21 @@ def get_tools() -> List[Dict[str, Any]]:
                         'type': 'string',
                         'description': 'Function handler (e.g., index.handler, lambda_function.lambda_handler)'
                     },
+                    'source_code': {
+                        'type': 'string',
+                        'description': 'Full contents of the handler file (Python, Node.js or Ruby). Use this or s3_bucket and s3_key'
+                    },
+                    's3_bucket': {
+                        'type': 'string',
+                        'description': 'S3 bucket holding the deployment ZIP'
+                    },
+                    's3_key': {
+                        'type': 'string',
+                        'description': 'S3 key of the deployment ZIP'
+                    },
                     'zip_file_path': {
                         'type': 'string',
-                        'description': 'Path to ZIP file containing function code'
+                        'description': 'Local path to a deployment ZIP. Self-hosted installs only'
                     },
                     'description': {
                         'type': 'string',
@@ -14471,7 +14529,7 @@ def get_tools() -> List[Dict[str, Any]]:
                         'description': 'AWS region'
                     }
                 },
-                'required': ['function_name', 'runtime', 'role_arn', 'handler', 'zip_file_path']
+                'required': ['function_name', 'runtime', 'role_arn', 'handler']
             },
             'handler': create_lambda_function
         },
