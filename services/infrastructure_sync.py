@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 from models import db, InfrastructureResource, CostOptimization
 from botocore.exceptions import ClientError, NoCredentialsError
+from services.cost_explorer import get_smaller_instance_type
 from src.utils.timeutils import utcnow
 
 logger = logging.getLogger(__name__)
@@ -1486,7 +1487,7 @@ def check_rightsizing_opportunity(resource: InfrastructureResource) -> float:
         cpu_max = utilization['cpu']['max']
 
         if cpu_avg is not None and cpu_avg < 20.0 and cpu_max is not None and cpu_max < 50.0:
-            if any(size in instance_type for size in ['xlarge', '2xlarge', 'large']):
+            if get_smaller_instance_type(instance_type) != instance_type:
                 return resource.monthly_cost * 0.35
     except Exception as e:
         logger.warning(
@@ -1495,17 +1496,6 @@ def check_rightsizing_opportunity(resource: InfrastructureResource) -> float:
         )
 
     return 0.0
-
-
-def get_smaller_instance_type(instance_type: str) -> str:
-    """Suggest a smaller instance type"""
-    if '2xlarge' in instance_type:
-        return instance_type.replace('2xlarge', 'xlarge')
-    elif 'xlarge' in instance_type:
-        return instance_type.replace('xlarge', 'large')
-    elif 'large' in instance_type:
-        return instance_type.replace('large', 'medium')
-    return instance_type
 
 
 def check_reserved_instance_opportunities(user_id: int, resources: List):

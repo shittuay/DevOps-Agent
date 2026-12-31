@@ -1,4 +1,5 @@
 """AWS Cost Explorer and CloudWatch integration for real cost and utilization data."""
+import re
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 from models import db, InfrastructureResource, CostOptimization
@@ -312,7 +313,7 @@ def _check_ec2_utilization(user_id: int, resource: InfrastructureResource):
     # Rightsizing: avg CPU < 20% and max CPU < 50%
     elif cpu_avg < 20.0 and (cpu_max is not None and cpu_max < 50.0):
         instance_type = resource.resource_metadata.get('instance_type', '')
-        smaller_type = _get_smaller_instance_type(instance_type)
+        smaller_type = get_smaller_instance_type(instance_type)
         if smaller_type != instance_type:
             savings = resource.monthly_cost * 0.40
             create_or_update_recommendation(
@@ -361,7 +362,7 @@ def _check_rds_utilization(user_id: int, resource: InfrastructureResource):
 
     elif cpu_avg < 15.0:
         instance_class = resource.resource_metadata.get('instance_class', '')
-        smaller = _get_smaller_instance_type(instance_class)
+        smaller = get_smaller_instance_type(instance_class)
         if smaller != instance_class:
             savings = resource.monthly_cost * 0.35
             create_or_update_recommendation(
@@ -424,14 +425,35 @@ def create_or_update_recommendation(
         existing.potential_monthly_savings = savings
 
 
-def _get_smaller_instance_type(instance_type: str) -> str:
-    """Suggest a smaller instance type."""
-    if '2xlarge' in instance_type:
-        return instance_type.replace('2xlarge', 'xlarge')
-    elif 'xlarge' in instance_type:
-        return instance_type.replace('xlarge', 'large')
-    elif '.large' in instance_type:
-        return instance_type.replace('.large', '.medium')
-    elif '.medium' in instance_type:
-        return instance_type.replace('.medium', '.small')
-    return instance_type
+# Next size down, by the number in "<n>xlarge", and families whose ladder differs.
+_SMALLER_XLARGE = {2: 1, 3: 2, 4: 2, 6: 3, 8: 4, 9: 4, 10: 4, 12: 8, 16: 8, 18: 9, 24: 12, 32: 16, 48: 24}
+_FAMILY_SMALLER_XLARGE = {'c5': {12: 9}, 'c5d': {12: 9}, 'm4': {16: 10}, 'z1d': {12: 6}, 'i3en': {12: 6}}
+# GPU, storage-dense and high-memory families: low CPU doesn't mean oversized, and
+# many have no smaller size.
+_NOT_SIZED_BY_CPU = re.compile(r'^(p|g|gr|inf|trn|dl|f|vt|u|mac|hpc|d|h|x)\d')
+
+
+def get_smaller_instance_type(instance_type: str) -> str:
+    """The next size down for an EC2 type or RDS class, or the input when none is known."""
+    prefix, bare = ('db.', instance_type[3:]) if instance_type.startswith('db.') else ('', instance_type)
+    family, _, size = bare.partition('.')
+    if not size or _NOT_SIZED_BY_CPU.match(family):
+        return instance_type
+
+    burstable = family.startswith('t')
+    # Graviton general types (m7g, c6gn, r6gd) have a medium size on EC2, not on RDS.
+    has_medium = burstable or (not prefix and re.match(r'^[mcr]\d+g', family))
+    smaller = None
+    match = re.fullmatch(r'(\d*)xlarge', size)
+    if match and match.group(1) in ('', '1'):
+        smaller = 'large'
+    elif match:
+        count = int(match.group(1))
+        target = _FAMILY_SMALLER_XLARGE.get(family, {}).get(count) or _SMALLER_XLARGE.get(count)
+        if target:
+            smaller = 'xlarge' if target == 1 else f'{target}xlarge'
+    elif size == 'large' and has_medium:
+        smaller = 'medium'
+    elif size == 'medium' and burstable:
+        smaller = 'small'
+    return f'{prefix}{family}.{smaller}' if smaller else instance_type

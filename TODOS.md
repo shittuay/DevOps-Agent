@@ -71,7 +71,7 @@ Move route clusters into `routes/` blueprints group by group (chat APIs, dashboa
 `services/scheduler.py`: PID file lock prevents duplicate scheduler threads under gunicorn. Added `_run_monitoring_tick()` (every 60s) — calls `ProactiveMonitoringService.check_now(user_id)` for every active user with cloud credentials. `_run_infra_sync()` now calls `sync_user_infrastructure(user_id)` for stale users (was only logging). Per-user sync runs in isolated daemon threads.
 
 ### [x] Fix scheduler multi-worker race condition — DONE
-`services/scheduler.py`: `_acquire_scheduler_lock()` writes a PID file at startup. If another gunicorn worker already holds the lock and its process is alive, the new worker skips `start_scheduler()` silently. Stale locks from crashed workers are automatically reclaimed.
+`services/scheduler.py`: `_acquire_scheduler_lock()` takes an OS file lock (`flock`) at startup. If another gunicorn worker holds it, the new worker skips `start_scheduler()` silently. The kernel releases the lock when the owner exits, so crashed workers leave nothing stale.
 
 ### [x] Stripe webhook atomicity — already correct (no fix needed)
 `routes/billing.py`: `handle_checkout_completed()` subscription and credit_pack paths already have `try: db.session.commit() except Exception: db.session.rollback(); raise`. Outer handler returns 500 (triggering Stripe retry). Verified 2026-03-24.

@@ -48,6 +48,12 @@ class FakeS3:
     def get_bucket_versioning(self, Bucket):
         return {'Status': 'Enabled'}
 
+    def get_bucket_policy_status(self, Bucket):
+        raise ClientError({'Error': {'Code': 'NoSuchBucketPolicy'}}, 'GetBucketPolicyStatus')
+
+    def get_public_access_block(self, Bucket):
+        raise ClientError({'Error': {'Code': 'NoSuchPublicAccessBlockConfiguration'}}, 'GetPublicAccessBlock')
+
 
 class FakeEC2:
     meta = type('M', (), {'region_name': 'us-east-1'})()
