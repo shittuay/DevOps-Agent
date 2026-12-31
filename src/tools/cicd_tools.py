@@ -3,9 +3,8 @@ import re
 import requests
 import jenkins
 from github import Github, GithubException
-from urllib.parse import quote
 from typing import Dict, Any, List, Optional
-from ..utils import get_logger, assert_safe_url, safe_request
+from ..utils import get_logger, assert_safe_url, safe_request, path_segment
 
 
 logger = get_logger(__name__)
@@ -885,7 +884,7 @@ def list_gitlab_pipelines(
     """List CI/CD pipelines for a GitLab project."""
     try:
         token, base = _gitlab_auth(gitlab_token, gitlab_url)
-        pid = quote(str(project_id), safe='')
+        pid = path_segment(project_id, 'project_id')
         params: Dict[str, Any] = {'per_page': per_page}
         if ref:
             params['ref'] = ref
@@ -920,9 +919,9 @@ def get_gitlab_pipeline(
     """Get details of a specific GitLab pipeline."""
     try:
         token, base = _gitlab_auth(gitlab_token, gitlab_url)
-        pid = quote(str(project_id), safe='')
+        pid = path_segment(project_id, 'project_id')
         response = safe_request('GET', 
-            f'{base}/api/v4/projects/{pid}/pipelines/{pipeline_id}',
+            f'{base}/api/v4/projects/{pid}/pipelines/{path_segment(pipeline_id, "pipeline_id")}',
             headers={'PRIVATE-TOKEN': token},
             timeout=30
         )
@@ -955,7 +954,7 @@ def trigger_gitlab_pipeline(
     """Trigger a GitLab CI/CD pipeline on a branch or tag."""
     try:
         token, base = _gitlab_auth(gitlab_token, gitlab_url)
-        pid = quote(str(project_id), safe='')
+        pid = path_segment(project_id, 'project_id')
         payload: Dict[str, Any] = {'ref': ref}
         if variables:
             payload['variables'] = [{'key': k, 'value': v} for k, v in variables.items()]
@@ -989,9 +988,9 @@ def retry_gitlab_pipeline(
     """Retry a failed GitLab pipeline."""
     try:
         token, base = _gitlab_auth(gitlab_token, gitlab_url)
-        pid = quote(str(project_id), safe='')
+        pid = path_segment(project_id, 'project_id')
         response = safe_request('POST', 
-            f'{base}/api/v4/projects/{pid}/pipelines/{pipeline_id}/retry',
+            f'{base}/api/v4/projects/{pid}/pipelines/{path_segment(pipeline_id, "pipeline_id")}/retry',
             headers={'PRIVATE-TOKEN': token},
             timeout=30
         )
@@ -1017,9 +1016,9 @@ def cancel_gitlab_pipeline(
     """Cancel a running GitLab pipeline."""
     try:
         token, base = _gitlab_auth(gitlab_token, gitlab_url)
-        pid = quote(str(project_id), safe='')
+        pid = path_segment(project_id, 'project_id')
         response = safe_request('POST', 
-            f'{base}/api/v4/projects/{pid}/pipelines/{pipeline_id}/cancel',
+            f'{base}/api/v4/projects/{pid}/pipelines/{path_segment(pipeline_id, "pipeline_id")}/cancel',
             headers={'PRIVATE-TOKEN': token},
             timeout=30
         )
@@ -1043,9 +1042,9 @@ def list_gitlab_jobs(
     """List all jobs in a GitLab pipeline."""
     try:
         token, base = _gitlab_auth(gitlab_token, gitlab_url)
-        pid = quote(str(project_id), safe='')
+        pid = path_segment(project_id, 'project_id')
         response = safe_request('GET', 
-            f'{base}/api/v4/projects/{pid}/pipelines/{pipeline_id}/jobs',
+            f'{base}/api/v4/projects/{pid}/pipelines/{path_segment(pipeline_id, "pipeline_id")}/jobs',
             headers={'PRIVATE-TOKEN': token},
             timeout=30
         )
@@ -1073,9 +1072,9 @@ def get_gitlab_job_log(
     """Get the log output of a specific GitLab job."""
     try:
         token, base = _gitlab_auth(gitlab_token, gitlab_url)
-        pid = quote(str(project_id), safe='')
+        pid = path_segment(project_id, 'project_id')
         response = safe_request('GET', 
-            f'{base}/api/v4/projects/{pid}/jobs/{job_id}/trace',
+            f'{base}/api/v4/projects/{pid}/jobs/{path_segment(job_id, "job_id")}/trace',
             headers={'PRIVATE-TOKEN': token},
             timeout=60
         )
@@ -1102,12 +1101,12 @@ def approve_gitlab_deployment(
     """Approve or reject a GitLab deployment that requires manual approval."""
     try:
         token, base = _gitlab_auth(gitlab_token, gitlab_url)
-        pid = quote(str(project_id), safe='')
+        pid = path_segment(project_id, 'project_id')
         payload: Dict[str, Any] = {'status': status}
         if comment:
             payload['comment'] = comment
         response = safe_request('POST', 
-            f'{base}/api/v4/projects/{pid}/deployments/{deployment_id}/approval',
+            f'{base}/api/v4/projects/{pid}/deployments/{path_segment(deployment_id, "deployment_id")}/approval',
             headers={'PRIVATE-TOKEN': token},
             json=payload,
             timeout=30
@@ -1133,7 +1132,7 @@ def create_gitlab_pipeline_trigger(
     """Create a pipeline trigger token for external integrations."""
     try:
         token, base = _gitlab_auth(gitlab_token, gitlab_url)
-        pid = quote(str(project_id), safe='')
+        pid = path_segment(project_id, 'project_id')
         response = safe_request('POST', 
             f'{base}/api/v4/projects/{pid}/triggers',
             headers={'PRIVATE-TOKEN': token},

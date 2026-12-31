@@ -8,16 +8,19 @@ Rules that matter (2026-10-14 audit):
 - **A check that could not read the account is not a clean result.** Every area
   reports `ok` or `error` in `checks`; if no area could run at all the scan raises
   `SecurityScanError` instead of returning "no findings". A per-item read failure
-  (one bucket's ACL) is a warning on that check, never a pass.
+  (one bucket's ACL) is a warning on that check, never a pass, and never closes a
+  finding that is already open for that item.
 - **Each finding is counted once.** The old loop appended to the list it was
   iterating, so every new finding was counted twice.
 - **Fixed problems close.** An open finding that a check which ran successfully no
   longer sees is marked resolved; findings from a check that failed are left alone.
-- Security groups and RDS are regional; the region scanned is reported.
+- Security groups and RDS are regional; the region scanned is reported, and findings
+  from another region are left alone.
+- **A dismissed finding stays out** of the counts and notifications of later scans.
 """
 import logging
 import os as _os
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from botocore.exceptions import ClientError
 
@@ -71,18 +74,22 @@ def scan_aws_security(user_id: int) -> Dict:
     """
     checks: Dict[str, Dict] = {}
     found: List[Dict] = []
+    unread: Set[Tuple[str, str]] = set()  # (finding type, resource) that could not be read
+    regions: Dict[str, Optional[str]] = {}  # region each successful check looked at
     region = None
 
     for name, fn in (('s3', scan_s3_buckets), ('security_groups', scan_security_groups),
                      ('rds', scan_rds), ('iam', scan_iam_issues)):
         try:
-            items, warnings, check_region = fn(user_id)
+            items, warnings, check_region, check_unread = fn(user_id)
         except Exception as e:  # the whole area could not be read
             logger.warning("Security check %s failed for user %s: %s", name, user_id, e)
             checks[name] = {'status': 'error', 'error': _short(e), 'label': CHECK_LABELS[name]}
             continue
         checks[name] = {'status': 'ok', 'warnings': warnings, 'label': CHECK_LABELS[name]}
         region = region or check_region
+        regions[name] = check_region
+        unread |= check_unread
         found.extend(items)
 
     if not any(c['status'] == 'ok' for c in checks.values()):
@@ -101,6 +108,7 @@ def scan_aws_security(user_id: int) -> Dict:
         # The weekly summary reports findings only for a recent check; zero findings
         # with no check behind them is not a clean account.
         user_row.security_checked_at = now
+    dismissed: Set[Tuple[str, str]] = set()
     for (ftype, rid), data in unique.items():
         existing = SecurityFinding.query.filter_by(
             user_id=user_id, finding_type=ftype, affected_resource_id=rid or None,
@@ -109,6 +117,9 @@ def scan_aws_security(user_id: int) -> Dict:
             existing.last_detected = now
             existing.severity = data['severity']
             existing.title = data['title']
+            existing.region = data.get('region')
+            if existing.status == 'suppressed':
+                dismissed.add((ftype, rid))
             if existing.status == 'resolved':
                 existing.status = 'open'
                 existing.resolved_at = None
@@ -116,11 +127,12 @@ def scan_aws_security(user_id: int) -> Dict:
             db.session.add(SecurityFinding(user_id=user_id, **data))
 
     # Close what successful checks no longer see.
-    ran = {name for name, c in checks.items() if c['status'] == 'ok'}
-    seen = set(unique)
+    keep = set(unique) | unread
     resolved = 0
     for f in SecurityFinding.query.filter_by(user_id=user_id, status='open').all():
-        if CHECK_FOR_TYPE.get(f.finding_type) in ran and (f.finding_type, f.affected_resource_id or '') not in seen:
+        check = CHECK_FOR_TYPE.get(f.finding_type)
+        looked = check in regions and (not f.region or not regions[check] or f.region == regions[check])
+        if looked and (f.finding_type, f.affected_resource_id or '') not in keep:
             f.status = 'resolved'
             f.resolved_at = now
             f.resolution_notes = 'No longer detected by the security checks'
@@ -128,11 +140,12 @@ def scan_aws_security(user_id: int) -> Dict:
 
     db.session.commit()
 
-    findings = list(unique.values())
+    findings = [data for key, data in unique.items() if key not in dismissed]
     counts = {sev: sum(1 for f in findings if f['severity'] == sev) for sev in ('critical', 'high', 'medium', 'low')}
     results = {
         **counts,
         'total': len(findings),
+        'dismissed': len(dismissed),
         'findings': findings,
         'checks': checks,
         'region': region,
@@ -143,31 +156,64 @@ def scan_aws_security(user_id: int) -> Dict:
     return results
 
 
-def scan_s3_buckets(user_id: int):
-    """Public ACLs, default encryption and versioning on every bucket.
+_PUBLIC_GROUPS = ('/global/AllUsers', '/global/AuthenticatedUsers')  # the second is any AWS account
 
-    Returns (findings, warnings, region). Listing buckets failing raises; one
+
+def _acl_is_public(s3, bucket: str) -> bool:
+    return any((g.get('Grantee', {}).get('URI') or '').endswith(_PUBLIC_GROUPS)
+               for g in s3.get_bucket_acl(Bucket=bucket).get('Grants', []))
+
+
+def _policy_is_public(s3, bucket: str) -> bool:
+    try:
+        return bool(s3.get_bucket_policy_status(Bucket=bucket).get('PolicyStatus', {}).get('IsPublic'))
+    except ClientError as e:
+        if e.response.get('Error', {}).get('Code') == 'NoSuchBucketPolicy':
+            return False
+        raise
+
+
+def _block_public_access(s3, bucket: str) -> Dict:
+    """The bucket's Block Public Access settings; {} when unset or unreadable, so a
+    public grant is still reported."""
+    try:
+        return s3.get_public_access_block(Bucket=bucket).get('PublicAccessBlockConfiguration', {})
+    except Exception:
+        return {}
+
+
+def scan_s3_buckets(user_id: int):
+    """Public access (ACL or bucket policy), default encryption and versioning on every bucket.
+
+    Returns (findings, warnings, region, unread). Listing buckets failing raises; one
     bucket's read failing is a warning, never a pass.
     """
     s3 = _get_boto_client('s3', user_id)
-    findings, warnings = [], []
+    findings, warnings, unread = [], [], set()
     for bucket in s3.list_buckets().get('Buckets', []):
         name = bucket['Name']
         base = {'cloud_provider': 'aws', 'affected_resource_type': 's3_bucket',
                 'affected_resource_id': name, 'affected_resource_name': name, 'compliance_frameworks': ['CIS']}
 
-        try:
-            acl = s3.get_bucket_acl(Bucket=name)
-            if any(g.get('Grantee', {}).get('Type') == 'Group' and 'AllUsers' in g.get('Grantee', {}).get('URI', '')
-                   for g in acl.get('Grants', [])):
-                findings.append({**base, 'finding_type': 'open_s3_bucket', 'severity': 'critical',
-                                 'title': f'Publicly readable S3 bucket: {name}',
-                                 'description': f'Bucket "{name}" grants access to everyone on the internet through its ACL.',
-                                 'cis_benchmark_id': 'CIS-2.1.5',
-                                 'remediation_steps': f'aws s3api put-bucket-acl --bucket {name} --acl private, then turn on Block Public Access',
-                                 'risk_score': 95, 'exploitability': 'high'})
-        except Exception as e:
-            warnings.append(f'{name}: could not read its access settings ({_short(e)})')
+        public_through = []
+        for source, blocked_by, is_public in (('its ACL', 'IgnorePublicAcls', _acl_is_public),
+                                              ('its bucket policy', 'RestrictPublicBuckets', _policy_is_public)):
+            try:
+                if is_public(s3, name) and not _block_public_access(s3, name).get(blocked_by):
+                    public_through.append(source)
+            except Exception as e:
+                warnings.append(f'{name}: could not read {source} ({_short(e)})')
+                unread.add(('open_s3_bucket', name))
+        if public_through:
+            findings.append({**base, 'finding_type': 'open_s3_bucket', 'severity': 'critical',
+                             'title': f'Publicly accessible S3 bucket: {name}',
+                             'description': f'Bucket "{name}" allows access from outside your account through '
+                                            f'{" and ".join(public_through)}.',
+                             'cis_benchmark_id': 'CIS-2.1.5',
+                             'remediation_steps': f'Turn on Block Public Access for {name}, then remove the public grant '
+                                                  f'from {" and ".join(public_through)}. A bucket that serves a public '
+                                                  'website needs CloudFront first.',
+                             'risk_score': 95, 'exploitability': 'high'})
 
         try:
             s3.get_bucket_encryption(Bucket=name)
@@ -181,8 +227,10 @@ def scan_s3_buckets(user_id: int):
                                  'risk_score': 75, 'exploitability': 'medium'})
             else:
                 warnings.append(f'{name}: could not read its encryption setting ({_short(e)})')
+                unread.add(('unencrypted_s3_bucket', name))
         except Exception as e:
             warnings.append(f'{name}: could not read its encryption setting ({_short(e)})')
+            unread.add(('unencrypted_s3_bucket', name))
 
         try:
             if s3.get_bucket_versioning(Bucket=name).get('Status') != 'Enabled':
@@ -194,7 +242,8 @@ def scan_s3_buckets(user_id: int):
                                  'risk_score': 55, 'exploitability': 'low'})
         except Exception as e:
             warnings.append(f'{name}: could not read its versioning setting ({_short(e)})')
-    return findings, warnings, None
+            unread.add(('unversioned_s3_bucket', name))
+    return findings, warnings, None, unread
 
 
 _SENSITIVE_PORTS = {22, 3389, 3306, 5432, 1433, 27017, 6379}
@@ -237,7 +286,7 @@ def scan_security_groups(user_id: int):
                 'finding_data': {'ports': ports},
                 'remediation_steps': f'Limit {sg_id} to the addresses that need it instead of 0.0.0.0/0',
                 'risk_score': 85 if sensitive else 65, 'exploitability': 'high'})
-    return findings, [], region
+    return findings, [], region, set()
 
 
 def scan_rds(user_id: int):
@@ -265,13 +314,13 @@ def scan_rds(user_id: int):
                                  'cis_benchmark_id': 'CIS-2.3.1',
                                  'remediation_steps': 'Copy a snapshot with encryption on and restore from it',
                                  'risk_score': 80, 'exploitability': 'medium'})
-    return findings, [], region
+    return findings, [], region, set()
 
 
 def scan_iam_issues(user_id: int):
     """IAM users with a console password but no MFA device."""
     iam = _get_boto_client('iam', user_id)
-    findings, warnings = [], []
+    findings, warnings, unread = [], [], set()
     for page in iam.get_paginator('list_users').paginate():
         for user in page.get('Users', []):
             username = user['UserName']
@@ -281,6 +330,7 @@ def scan_iam_issues(user_id: int):
                 if e.response.get('Error', {}).get('Code') == 'NoSuchEntity':
                     continue  # no console password, so console MFA does not apply
                 warnings.append(f'{username}: could not read console access ({_short(e)})')
+                unread.add(('iam_user_without_mfa', username))
                 continue
             try:
                 if not iam.list_mfa_devices(UserName=username).get('MFADevices'):
@@ -295,7 +345,8 @@ def scan_iam_issues(user_id: int):
                         'risk_score': 60, 'exploitability': 'medium'})
             except Exception as e:
                 warnings.append(f'{username}: could not read MFA devices ({_short(e)})')
-    return findings, warnings, None
+                unread.add(('iam_user_without_mfa', username))
+    return findings, warnings, None, unread
 
 
 def get_security_summary(user_id: int) -> Dict:

@@ -1,7 +1,7 @@
 """Nexus Repository Manager tools for DevOps Agent."""
 import requests
 from typing import Dict, Any, Optional, List
-from ..utils import get_logger, assert_safe_url, safe_request
+from ..utils import get_logger, assert_safe_url, safe_request, path_segment
 
 logger = get_logger(__name__)
 
@@ -82,7 +82,7 @@ def nexus_get_repository(
     try:
         url, auth = _get_nexus_client(base_url, username, password)
         response = safe_request('GET', 
-            f'{url}/service/rest/v1/repositories/{repository_name}',
+            f'{url}/service/rest/v1/repositories/{path_segment(repository_name, "repository_name")}',
             auth=auth,
             timeout=30
         )
@@ -124,7 +124,7 @@ def nexus_create_repository(
             payload['maven'] = {'versionPolicy': 'MIXED', 'layoutPolicy': 'STRICT'}
 
         response = safe_request('POST', 
-            f'{url}/service/rest/v1/repositories/{format}/{type}',
+            f'{url}/service/rest/v1/repositories/{path_segment(format, "format")}/{path_segment(type, "type")}',
             auth=auth,
             json=payload,
             timeout=30
@@ -157,7 +157,7 @@ def nexus_delete_repository(
     try:
         url, auth = _get_nexus_client(base_url, username, password)
         response = safe_request('DELETE', 
-            f'{url}/service/rest/v1/repositories/{repository_name}',
+            f'{url}/service/rest/v1/repositories/{path_segment(repository_name, "repository_name")}',
             auth=auth,
             timeout=30
         )
@@ -243,7 +243,7 @@ def nexus_get_component(
     try:
         url, auth = _get_nexus_client(base_url, username, password)
         response = safe_request('GET', 
-            f'{url}/service/rest/v1/components/{component_id}',
+            f'{url}/service/rest/v1/components/{path_segment(component_id, "component_id")}',
             auth=auth,
             timeout=30
         )
@@ -264,7 +264,7 @@ def nexus_delete_component(
     try:
         url, auth = _get_nexus_client(base_url, username, password)
         response = safe_request('DELETE', 
-            f'{url}/service/rest/v1/components/{component_id}',
+            f'{url}/service/rest/v1/components/{path_segment(component_id, "component_id")}',
             auth=auth,
             timeout=30
         )
@@ -334,7 +334,7 @@ def nexus_delete_asset(
     try:
         url, auth = _get_nexus_client(base_url, username, password)
         response = safe_request('DELETE', 
-            f'{url}/service/rest/v1/assets/{asset_id}',
+            f'{url}/service/rest/v1/assets/{path_segment(asset_id, "asset_id")}',
             auth=auth,
             timeout=30
         )

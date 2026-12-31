@@ -2,7 +2,7 @@
 import requests
 from typing import Dict, Any, Optional, List
 from datetime import datetime
-from ..utils import get_logger
+from ..utils import get_logger, path_segment
 from .integration_auth import credentials
 
 logger = get_logger(__name__)
@@ -206,7 +206,7 @@ def pagerduty_get_incident(
 
         # ssrf-safe: hardcoded api.pagerduty.com
         response = requests.get(
-            f'https://api.pagerduty.com/incidents/{incident_id}',
+            f'https://api.pagerduty.com/incidents/{path_segment(incident_id, "incident_id")}',
             headers=headers,
             timeout=30
         )
@@ -283,7 +283,7 @@ def pagerduty_update_incident(
 
         # ssrf-safe: hardcoded api.pagerduty.com
         response = requests.put(
-            f'https://api.pagerduty.com/incidents/{incident_id}',
+            f'https://api.pagerduty.com/incidents/{path_segment(incident_id, "incident_id")}',
             headers=headers,
             json=incident_data,
             timeout=30
@@ -335,7 +335,7 @@ def pagerduty_add_note(
 
         # ssrf-safe: hardcoded api.pagerduty.com
         response = requests.post(
-            f'https://api.pagerduty.com/incidents/{incident_id}/notes',
+            f'https://api.pagerduty.com/incidents/{path_segment(incident_id, "incident_id")}/notes',
             headers=headers,
             json=note_data,
             timeout=30
@@ -644,7 +644,7 @@ def opsgenie_get_alert(
 
         # ssrf-safe: hardcoded api.opsgenie.com / api.eu.opsgenie.com via _opsgenie_auth()
         response = requests.get(
-            f'{base_url}/alerts/{alert_id}',
+            f'{base_url}/alerts/{path_segment(alert_id, "alert_id")}',
             headers=headers,
             params={'identifierType': identifier_type},
             timeout=30
@@ -711,7 +711,7 @@ def opsgenie_acknowledge_alert(
 
         # ssrf-safe: hardcoded api.opsgenie.com / api.eu.opsgenie.com via _opsgenie_auth()
         response = requests.post(
-            f'{base_url}/alerts/{alert_id}/acknowledge',
+            f'{base_url}/alerts/{path_segment(alert_id, "alert_id")}/acknowledge',
             headers=headers,
             params={'identifierType': identifier_type},
             json=ack_data,
@@ -763,7 +763,7 @@ def opsgenie_close_alert(
 
         # ssrf-safe: hardcoded api.opsgenie.com / api.eu.opsgenie.com via _opsgenie_auth()
         response = requests.post(
-            f'{base_url}/alerts/{alert_id}/close',
+            f'{base_url}/alerts/{path_segment(alert_id, "alert_id")}/close',
             headers=headers,
             params={'identifierType': identifier_type},
             json=close_data,
@@ -813,7 +813,7 @@ def opsgenie_add_note(
 
         # ssrf-safe: hardcoded api.opsgenie.com / api.eu.opsgenie.com via _opsgenie_auth()
         response = requests.post(
-            f'{base_url}/alerts/{alert_id}/notes',
+            f'{base_url}/alerts/{path_segment(alert_id, "alert_id")}/notes',
             headers=headers,
             params={'identifierType': identifier_type},
             json=note_data,
@@ -899,7 +899,7 @@ def opsgenie_get_oncall(
 
         # ssrf-safe: hardcoded api.opsgenie.com / api.eu.opsgenie.com via _opsgenie_auth()
         response = requests.get(
-            f'{base_url}/schedules/{schedule_id}/on-calls',
+            f'{base_url}/schedules/{path_segment(schedule_id, "schedule_id")}/on-calls',
             headers=headers,
             params={'flat': str(flat).lower()},
             timeout=30
@@ -961,7 +961,7 @@ def opsgenie_escalate_alert(
 
         # ssrf-safe: hardcoded api.opsgenie.com / api.eu.opsgenie.com via _opsgenie_auth()
         response = requests.post(
-            f'{base_url}/alerts/{alert_id}/escalate',
+            f'{base_url}/alerts/{path_segment(alert_id, "alert_id")}/escalate',
             headers=headers,
             params={'identifierType': identifier_type},
             json=escalate_data,

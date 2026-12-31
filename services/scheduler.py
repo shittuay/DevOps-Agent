@@ -4,7 +4,7 @@ Scheduled Infrastructure Checks Service
 Runs periodic background tasks: infrastructure sync, budget alerts, the weekly
 digest email, onboarding emails, backups and health checks.
 
-Multi-worker safety: uses a PID file lock so only one gunicorn worker
+Multi-worker safety: uses an OS file lock so only one gunicorn worker
 starts the scheduler thread. Other workers skip silently.
 """
 
@@ -15,65 +15,69 @@ from datetime import datetime, timedelta
 from typing import Dict, Any
 from src.utils.timeutils import utcnow
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+
 logger = logging.getLogger(__name__)
 
 _scheduler_thread = None
 _stop_event = threading.Event()
 _LOCK_FILE = os.path.join(os.path.dirname(__file__), '..', '.scheduler.lock')
+_lock_handle = None  # open while this process owns the scheduler
 
 
 def _acquire_scheduler_lock() -> bool:
     """
-    Try to acquire the scheduler PID lock.
+    Take the scheduler lock. True means this process should run the scheduler.
 
-    Returns True if this process owns the lock (should start the scheduler).
-    Returns False if another process already holds it.
-
-    The lock file stores the owning PID. On startup, if the PID in the file
-    is no longer alive, we steal the lock (handles crashes / ungraceful restarts).
+    An OS file lock, held for the life of the process: only one gunicorn worker can
+    win even when all of them import the app at once, and the kernel drops it when
+    the owner exits, however it exits. A PID in a file gave neither: workers starting
+    together could all see a dead PID and all start, and after a reboot the old PID
+    could belong to an unrelated process, so no worker started.
     """
-    lock_path = os.path.abspath(_LOCK_FILE)
-    my_pid = os.getpid()
+    global _lock_handle
+    if fcntl is None:
+        return True  # Windows development: a single process
+    if _lock_handle is not None:
+        return True
 
+    handle = None
     try:
-        if os.path.exists(lock_path):
-            try:
-                with open(lock_path) as f:
-                    existing_pid = int(f.read().strip())
-                # Check if that process is still alive
-                os.kill(existing_pid, 0)  # signal 0 = existence check only
-                if existing_pid == my_pid:
-                    return True  # we already own it
-                logger.debug(f"Scheduler lock held by PID {existing_pid} — skipping")
-                return False
-            except (ValueError, ProcessLookupError, PermissionError):
-                # PID file corrupt or process is dead — steal the lock
-                pass
-
-        with open(lock_path, 'w') as f:
-            f.write(str(my_pid))
-        logger.info(f"Scheduler lock acquired by PID {my_pid}")
+        handle = open(os.path.abspath(_LOCK_FILE), 'a+')
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        logger.debug("Scheduler lock held by another worker, skipping")
+        return False
+    except OSError as e:
+        # The lock file itself is unusable: start anyway so scheduled work still runs.
+        if handle is not None:
+            handle.close()
+        logger.warning(f"Could not use the scheduler lock file: {e}. Starting anyway")
         return True
 
-    except Exception as e:
-        # If we can't manage the lock file at all, fail open (start the scheduler)
-        # so autonomous ops still run. Log a warning so ops can investigate.
-        logger.warning(f"Could not manage scheduler lock file: {e} — starting anyway")
-        return True
+    _lock_handle = handle
+    try:  # the PID is only for a person reading the file
+        handle.truncate(0)
+        handle.write(str(os.getpid()))
+        handle.flush()
+    except OSError:
+        pass
+    logger.info(f"Scheduler lock acquired by PID {os.getpid()}")
+    return True
 
 
 def _release_scheduler_lock():
-    """Release the PID lock if this process owns it."""
-    lock_path = os.path.abspath(_LOCK_FILE)
-    try:
-        if os.path.exists(lock_path):
-            with open(lock_path) as f:
-                pid = int(f.read().strip())
-            if pid == os.getpid():
-                os.remove(lock_path)
-                logger.debug("Scheduler lock released")
-    except Exception:
-        pass
+    """Release the lock if this process holds it. The file stays: deleting it would let
+    two processes lock two different files."""
+    global _lock_handle
+    if _lock_handle is not None:
+        _lock_handle.close()
+        _lock_handle = None
+        logger.debug("Scheduler lock released")
 
 
 def start_scheduler(app, db):
