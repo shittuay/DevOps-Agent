@@ -1,4 +1,5 @@
 """CI/CD pipeline integration tools for DevOps Agent."""
+from itertools import islice
 import re
 import requests
 import jenkins
@@ -517,7 +518,7 @@ def get_github_workflow_runs(
         runs_list = repo.get_workflow_runs(status=status)
 
         runs = []
-        for run in list(runs_list)[:20]:  # Limit to 20 runs
+        for run in islice(runs_list, 20):  # Limit to 20 runs
             # Filter by workflow name if specified
             if workflow_name and workflow_name not in run.name:
                 continue
@@ -646,7 +647,7 @@ def get_github_run_jobs(
         g = Github(_get_github_token(github_token))
         run = g.get_repo(f"{repo_owner}/{repo_name}").get_workflow_run(run_id)
         jobs = []
-        for job in list(run.jobs())[:30]:
+        for job in islice(run.jobs(), 30):
             entry = {
                 'id': job.id,
                 'name': job.name,

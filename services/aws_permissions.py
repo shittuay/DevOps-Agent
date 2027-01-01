@@ -19,6 +19,7 @@ only a real AccessDenied from AWS creates one.
 import json
 import logging
 import re
+import shlex
 import time
 from datetime import timedelta
 from typing import Any, Dict, Optional
@@ -189,14 +190,16 @@ def _principal(user_id: int, principal_arn: Optional[str]) -> Dict[str, Optional
 
 def manual_steps(principal: Dict, policy: Dict) -> Dict[str, str]:
     """Console steps and one CLI command that add the policy by hand."""
-    doc = json.dumps(policy, separators=(',', ':'))
+    # The owner pastes this into a shell, and a resource ARN can hold a quote (an S3 key may).
+    doc = shlex.quote(json.dumps(policy, separators=(',', ':')))
+    name = shlex.quote(principal.get('name') or '')
     if principal.get('type') == 'role':
-        cli = (f"aws iam put-role-policy --role-name {principal['name']} "
-               f"--policy-name {GRANTED_POLICY_NAME}-{int(time.time())} --policy-document '{doc}'")
+        cli = (f"aws iam put-role-policy --role-name {name} "
+               f"--policy-name {GRANTED_POLICY_NAME}-{int(time.time())} --policy-document {doc}")
         where = f"IAM > Roles > {principal['name']} > Add permissions > Create inline policy > JSON"
     elif principal.get('type') == 'user':
-        cli = (f"aws iam put-user-policy --user-name {principal['name']} "
-               f"--policy-name {GRANTED_POLICY_NAME}-{int(time.time())} --policy-document '{doc}'")
+        cli = (f"aws iam put-user-policy --user-name {name} "
+               f"--policy-name {GRANTED_POLICY_NAME}-{int(time.time())} --policy-document {doc}")
         where = f"IAM > Users > {principal['name']} > Add permissions > Create inline policy > JSON"
     else:
         cli = ''
@@ -262,7 +265,6 @@ def file_request(user_id: int, conversation_id: Optional[str], tool_name: str,
                           conversation_id=conversation_id)
 
 
-_READ_VERBS = ('List', 'Describe', 'Get', 'BatchGet')
 HINT_AFTER_WRITE_DENIALS = 2
 HINT_WINDOW = timedelta(hours=6)
 

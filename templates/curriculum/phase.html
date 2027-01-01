@@ -8,8 +8,9 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&family=IBM+Plex+Mono:wght@400;500;600&family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/theme.css') }}">
-<!-- marked.js for markdown rendering -->
-<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+<!-- Markdown rendering for the Coach. Served by us at a fixed version, never from a CDN. -->
+<script src="{{ url_for('static', filename='js/vendor/marked-18.4.5.js') }}"></script>
+<script src="{{ url_for('static', filename='js/vendor/dompurify-3.5.3.js') }}"></script>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body { font-family: 'Outfit', sans-serif; background: var(--bg-primary); color: var(--text-primary); min-height: 100vh; }
@@ -1054,11 +1055,11 @@ function escHtml(str) {
     return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
 
-// marked loads from a CDN; if it is blocked or fails, show the answer as plain text instead of
-// throwing (which used to replace the whole answer with "marked is not defined").
+// marked passes raw HTML through, and the answer is model output, so it is always sanitized.
+// If either library failed to load, show the answer as plain text instead.
 function renderMarkdown(text) {
-    if (window.marked && typeof window.marked.parse === 'function') {
-        try { return window.marked.parse(text); } catch (_) { /* fall through to plain text */ }
+    if (window.marked && window.DOMPurify && window.DOMPurify.isSupported) {
+        try { return window.DOMPurify.sanitize(window.marked.parse(text)); } catch (_) { /* fall through to plain text */ }
     }
     return '<div style="white-space:pre-wrap">' + escHtml(text) + '</div>';
 }

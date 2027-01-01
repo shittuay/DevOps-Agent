@@ -1,4 +1,5 @@
 """Git operations tools for DevOps Agent."""
+from itertools import islice
 import os
 import re
 from git import Repo, GitCommandError
@@ -286,7 +287,7 @@ def list_pull_requests(
         prs_list = repo.get_pulls(state=state)
 
         prs = []
-        for pr in list(prs_list)[:20]:  # Limit to 20 PRs
+        for pr in islice(prs_list, 20):  # Limit to 20 PRs
             prs.append({
                 'number': pr.number,
                 'title': pr.title,
@@ -359,7 +360,7 @@ def get_pull_request_details(
 
         # Get reviews
         reviews = []
-        for review in list(pr.get_reviews())[:10]:
+        for review in islice(pr.get_reviews(), 10):
             reviews.append({
                 'user': review.user.login,
                 'state': review.state,

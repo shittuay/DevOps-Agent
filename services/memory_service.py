@@ -10,7 +10,7 @@ import math
 import logging
 from collections import Counter
 from datetime import datetime
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +29,26 @@ STOPWORDS = {
     'every', 'both', 'few', 'more', 'most', 'other', 'some', 'such', 'no',
     'only', 'own', 'same', 'than', 'too', 'also',
 }
+
+
+# A memory is added to the system prompt of later chats, where the message length limit and
+# injection check don't reach. Apply both when it is saved, and the length again when it is
+# used, so rows saved before this check can't flood the prompt.
+MAX_MEMORY_LENGTH = 2000
+
+
+def validate_memory(content: Any) -> Tuple[str, Optional[str]]:
+    """(clean content, error). error is None when the memory may be stored."""
+    from services.input_sanitizer import sanitize_input, validate_message
+    text = sanitize_input(content) if isinstance(content, str) else ''
+    if not text:
+        return '', 'Content required'
+    if len(text) > MAX_MEMORY_LENGTH:
+        return '', f'Memory too long ({len(text)} characters). Maximum is {MAX_MEMORY_LENGTH}.'
+    ok, _reason = validate_message(text)
+    if not ok:
+        return '', 'This memory contains text that is not allowed.'
+    return text, None
 
 
 def _tokenize(text: str) -> List[str]:
@@ -169,7 +189,7 @@ def get_context_for_conversation(db, user_id: int, message: str,
 
     lines = ["Relevant context from previous interactions:"]
     for mem in results:
-        lines.append(f"- [{mem['category']}] {mem['content']}")
+        lines.append(f"- [{mem['category']}] {mem['content'][:MAX_MEMORY_LENGTH]}")
 
     return "\n".join(lines)
 

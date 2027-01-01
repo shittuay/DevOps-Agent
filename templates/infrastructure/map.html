@@ -650,7 +650,7 @@ function showTip(mx, my, n){
     ].filter(Boolean);
     const investigateUrl = '/chat?ctx=resource'
         + '&type=' + encodeURIComponent(n.type || 'resource')
-        + '&id='   + encodeURIComponent(n.id)
+        + '&id='   + encodeURIComponent(n.sub || n.id)
         + '&name=' + encodeURIComponent(n.label || n.id)
         + '&action=investigate';
     tip.innerHTML='<strong>'+esc(n.label)+'</strong>'+
