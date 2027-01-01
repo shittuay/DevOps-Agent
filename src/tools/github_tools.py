@@ -1,5 +1,6 @@
 """GitHub tools for DevOps Agent — comprehensive repository, issue, PR, and Actions management."""
-from typing import Dict, Any, List, Optional
+from itertools import islice
+from typing import Dict, Any, Iterable, List, Optional
 from ..utils import get_logger
 
 logger = get_logger(__name__)
@@ -10,6 +11,15 @@ def _get_github_client(token: Optional[str] = None):
     from github import Github
     from .integration_auth import credentials
     return Github(credentials('github', token=token)['token'])
+
+
+def _first(results: Iterable, limit: int) -> Iterable:
+    """The first `limit` results, fetching only the pages that hold them.
+
+    list(results)[:limit] downloads every page first: on a busy repository that is
+    thousands of requests, which hangs the chat and uses up the user's GitHub rate limit.
+    """
+    return islice(results, max(0, int(limit)))
 
 
 # ============================================
@@ -28,7 +38,7 @@ def github_list_repos(owner: Optional[str] = None, type: str = 'all', sort: str 
             repos = g.get_user().get_repos(type=type, sort=sort)
 
         repo_list = []
-        for repo in list(repos)[:limit]:
+        for repo in _first(repos, limit):
             repo_list.append({
                 'full_name': repo.full_name,
                 'description': repo.description,
@@ -124,9 +134,10 @@ def github_list_issues(repo_full_name: str, state: str = 'open', labels: Optiona
 
         issues = repo.get_issues(**kwargs)
         issue_list = []
-        for issue in list(issues)[:limit]:
-            if issue.pull_request:
-                continue
+        # GitHub lists pull requests as issues; skip them without using up the limit,
+        # but stop after a few pages on a repository that is nearly all pull requests.
+        only_issues = (i for i in _first(issues, 300) if not i.pull_request)
+        for issue in _first(only_issues, limit):
             issue_list.append({
                 'number': issue.number,
                 'title': issue.title,
@@ -260,7 +271,7 @@ def github_list_branches(repo_full_name: str, limit: int = 30,
         g = _get_github_client(github_token)
         repo = g.get_repo(repo_full_name)
         branches = []
-        for b in list(repo.get_branches())[:limit]:
+        for b in _first(repo.get_branches(), limit):
             branches.append({
                 'name': b.name,
                 'protected': b.protected,
@@ -299,7 +310,7 @@ def github_list_releases(repo_full_name: str, limit: int = 10,
         g = _get_github_client(github_token)
         repo = g.get_repo(repo_full_name)
         releases = []
-        for r in list(repo.get_releases())[:limit]:
+        for r in _first(repo.get_releases(), limit):
             releases.append({
                 'tag': r.tag_name,
                 'name': r.title,
@@ -382,7 +393,7 @@ def github_list_workflow_runs(repo_full_name: str, workflow_id: Optional[int] = 
             runs = repo.get_workflow_runs(**kwargs)
 
         run_list = []
-        for r in list(runs)[:limit]:
+        for r in _first(runs, limit):
             run_list.append({
                 'id': r.id,
                 'name': r.name,
@@ -430,7 +441,7 @@ def github_list_collaborators(repo_full_name: str, limit: int = 30,
         g = _get_github_client(github_token)
         repo = g.get_repo(repo_full_name)
         collabs = []
-        for c in list(repo.get_collaborators())[:limit]:
+        for c in _first(repo.get_collaborators(), limit):
             perms = repo.get_collaborator_permission(c)
             collabs.append({
                 'login': c.login,

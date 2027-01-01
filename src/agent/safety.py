@@ -310,6 +310,7 @@ class SafetyValidator:
             'exec_pod_command',
             'create_nsg_rule',
             'create_sql_firewall_rule',
+            'create_container_instance',  # always gets a public IP
             'restart_container_instance',
             'restart_cloud_sql_instance',
             'create_firewall_rule',

@@ -1979,6 +1979,20 @@ conversation. The client never sends a conversation id with a chat message; the
 server resolves it from the session alone. Adding `&wf_exec=<id>` additionally
 auto-sends a workflow prompt stashed in `sessionStorage` — see the Workflows note below.
 
+**Page and resource context is a prompt-injection path (2027-01-01 review).** The chat page reads
+`ctx`/`type`/`id`/`name` from its own URL, and `/api/chat/stream` copied them into the system prompt,
+after the guardrail screen and unseen by the user: a link to `/chat?ctx=<instructions>` planted
+instructions in the next message. `services/chat_context.focus_context()` now accepts only known page
+names and describes a resource only from the user's own `InfrastructureResource` row. **Nothing
+a browser sends may be written into the prompt as is, unless it goes through the guardrails.**
+Memories (`/api/memory`) had the same gap: `validate_memory()` applies the injection check and a
+2,000-character limit, and the limit is applied again on use. Same review: page scripts are served from
+`static/js/vendor/` at a fixed version, never an unpinned CDN link (`marked`'s current release no
+longer contains the file the Coach page asked for), and Coach Markdown goes through DOMPurify;
+GitHub list tools use `islice`, never `list(results)[:n]`, which downloads every page first;
+`create_container_instance` (always a public IP) is medium risk. Guard:
+`tests/test_review_2027_01_01.py`.
+
 **New model:** `ChatArtifact` (fields: `artifact_type`, `title`, `content`, `version`, `is_latest`, `parent_id`)
 **New columns on `ChatMessage`:** `tool_trace` (JSONB), `page_context` (VARCHAR 100)
 

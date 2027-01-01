@@ -868,7 +868,10 @@ def create_storage_account(
             sku=Sku(name=sku_name),
             kind=kind,
             location=location,
-            tags=tags or {}
+            tags=tags or {},
+            allow_blob_public_access=False,
+            enable_https_traffic_only=True,
+            minimum_tls_version='TLS1_2',
         )
 
         result = storage_client.storage_accounts.begin_create(
@@ -2291,7 +2294,7 @@ def get_tools() -> List[Dict[str, Any]]:
         # ---- Container Instance Lifecycle ----
         {
             'name': 'create_container_instance',
-            'description': 'Create an Azure Container Instance (serverless container).',
+            'description': 'Create an Azure Container Instance (serverless container) with a public IP: its port is open to the internet.',
             'input_schema': {
                 'type': 'object',
                 'properties': {

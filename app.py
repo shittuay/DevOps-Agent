@@ -1854,6 +1854,7 @@ def update_onboarding_step():
 
 @app.route('/api/onboarding/scan', methods=['POST'])
 @login_required
+@limiter.limit("3 per minute")
 def onboarding_scan():
     """
     Trigger a first-time infrastructure discovery scan.
@@ -3725,14 +3726,12 @@ def api_chat_stream():
             sandbox_active = True
 
         # Inject page and resource context (sent by frontend when user is on a specific page/resource)
-        _page_ctx = data.get('page_context', '')
-        _resource_ctx = data.get('resource_context', '')
-        if _page_ctx:
-            preferences_context = (preferences_context or '') + \
-                f'\n\nCURRENT PAGE CONTEXT: User is viewing {_page_ctx}.'
-        if _resource_ctx:
-            preferences_context = (preferences_context or '') + \
-                f'\nFOCUSED RESOURCE: {_resource_ctx}'
+        # These come from the page URL, so a link can set them: see services/chat_context.py.
+        from services.chat_context import focus_context, page_context_label
+        _page_ctx = page_context_label(data.get('page_context'))
+        _focus_ctx = focus_context(current_user.id, _page_ctx, data.get('resource_context'))
+        if _focus_ctx:
+            preferences_context = (preferences_context or '') + '\n\n' + _focus_ctx
 
         # Inject skills context (trigger-matched built-in skills + learned infrastructure summary)
         try:
@@ -3961,7 +3960,7 @@ def api_chat_stream():
                                 role='assistant',
                                 content=complete,
                                 tool_trace=_tool_events_log if _tool_events_log else None,
-                                page_context=_page_ctx[:100] if _page_ctx else None,
+                                page_context=_page_ctx or None,
                             )
                             db.session.add(assistant_msg)
                             db.session.flush()
@@ -5384,15 +5383,23 @@ def get_memories():
 def add_memory():
     """Store a new memory entry."""
     from services.memory_service import store_memory
-    data = request.get_json() or {}
-    content = data.get('content', '').strip()
-    if not content:
-        return jsonify({'error': 'Content required'}), 400
+    from services.memory_service import validate_memory
+    data = request.get_json(silent=True)
+    data = data if isinstance(data, dict) else {}
+    content, error = validate_memory(data.get('content'))
+    if error:
+        return jsonify({'error': error}), 400
+    category = data.get('category', 'general')
+    importance = data.get('importance', 7)
+    if not isinstance(category, str) or not 0 < len(category) <= 50:
+        return jsonify({'error': 'category must be text of 50 characters or fewer'}), 400
+    if isinstance(importance, bool) or not isinstance(importance, int):
+        return jsonify({'error': 'importance must be a whole number from 1 to 10'}), 400
     memory = store_memory(
         db, current_user.id, content,
-        category=data.get('category', 'general'),
+        category=category,
         source='user',
-        importance=data.get('importance', 7),
+        importance=importance,
     )
     return jsonify({'memory': memory})
 
